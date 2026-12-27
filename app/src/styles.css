@@ -1601,3 +1601,108 @@ pre {
 .memory-editor:focus {
   border-color: #3b5b8c;
 }
+
+/* ---------- Painel direito em largura total ---------- */
+.app.right-max {
+  grid-template-columns: minmax(0, 1fr);
+}
+.app.right-max .sidebar,
+.app.right-max .chat-pane {
+  display: none;
+}
+.right-expand {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+.preview-head {
+  flex-wrap: wrap;
+}
+
+/* ---------- Veredito do revisor (separado de "Concluído") ---------- */
+.task-status.approved {
+  color: var(--good);
+  border-color: #2f5232;
+  font-weight: 700;
+}
+.task-status.rejected {
+  color: var(--bad);
+  border-color: #5a2a35;
+  font-weight: 700;
+}
+.tg-node.approved rect {
+  stroke: #3fb950;
+  stroke-width: 1.5;
+}
+.tg-node.rejected rect {
+  stroke: #e35d6a;
+  stroke-width: 1.5;
+}
+.tg-dot.approved {
+  fill: #4fbf7a;
+}
+.tg-dot.rejected {
+  fill: #e35d6a;
+}
+.tg-verdict {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+.tg-verdict.approved {
+  fill: #4fbf7a;
+}
+.tg-verdict.rejected {
+  fill: #e35d6a;
+}
+
+/* ---------- Modal de restauração de checkpoint ---------- */
+.rollback-modal {
+  width: min(620px, 92vw);
+}
+.rollback-info {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+  overflow: auto;
+}
+.rollback-info p {
+  margin: 0;
+}
+.rollback-title {
+  font-weight: 600;
+}
+.rollback-files {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  word-break: break-word;
+}
+
+/* Seletor do modelo do revisor (frontmatter do agente) */
+.revisor-model {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+}
+.revisor-model-head {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+}
+.revisor-model select {
+  width: 100%;
+  max-width: none;
+}
+.revisor-warn {
+  color: var(--warn);
+  font-size: 10px;
+  line-height: 1.3;
+}
