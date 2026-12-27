@@ -7,6 +7,8 @@ H="$(cd "$(dirname "$0")" && pwd)"
 cd "$H"
 
 export PATH="$H/.bun/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH"   # uvx (MCPs fetch/time) fica em ~/.local/bin
+export WORKDEV_HARNESS_HOME="$H"       # usado no opencode.json via {env:WORKDEV_HARNESS_HOME}
 
 # 0) Launcher de isolamento (Landlock, sem root): compila se preciso.
 SANDBOX_SRC="$H/sandbox/landlock-run.c"
@@ -32,6 +34,25 @@ if [ ! -x "$SANDBOX_BIN" ] || [ "$SANDBOX_SRC" -nt "$SANDBOX_BIN" ]; then
   fi
 fi
 export WORKDEV_SANDBOX_BIN="$SANDBOX_BIN"
+
+# 0c) Dependências das skills (venv Python + node_modules), instaladas sob demanda.
+SKILLS="$H/skills"
+if [ -f "$SKILLS/requirements.txt" ]; then
+  if [ ! -x "$SKILLS/.venv/bin/python" ] || [ "$SKILLS/requirements.txt" -nt "$SKILLS/.venv/.ready" ]; then
+    echo "preparando dependências Python das skills…"
+    if python3 -m venv "$SKILLS/.venv" >/dev/null 2>&1 && \
+       "$SKILLS/.venv/bin/pip" install -q --disable-pip-version-check -r "$SKILLS/requirements.txt"; then
+      touch "$SKILLS/.venv/.ready"
+    else
+      echo "AVISO: não instalou as dependências Python das skills; skills de texto seguem funcionando." >&2
+    fi
+  fi
+fi
+if [ -f "$SKILLS/package.json" ] && [ ! -d "$SKILLS/node_modules" ]; then
+  echo "preparando dependências Node das skills…"
+  ( cd "$SKILLS" && "$H/.bun/bin/bun" install ) || \
+    echo "AVISO: não instalou as dependências Node das skills." >&2
+fi
 
 export XDG_DATA_HOME="$H/.home/share"
 export XDG_CONFIG_HOME="$H/.home/config"

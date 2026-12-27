@@ -10,6 +10,7 @@
 .home2/
 node_modules/
 **/node_modules/
+skills/.venv/
 **/dist/
 **/.vite/
 **/coverage/

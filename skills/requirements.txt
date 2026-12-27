@@ -1,0 +1,17 @@
+# Dependências Python das skills (instaladas em skills/.venv pelo start.sh)
+python-docx
+lxml
+defusedxml
+openpyxl
+pandas
+python-pptx
+Pillow
+pypdf
+pdfplumber
+pdf2image
+PyYAML
+imageio
+numpy
+markitdown[all]
+mcp
+playwright

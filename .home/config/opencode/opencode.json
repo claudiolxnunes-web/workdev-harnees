@@ -4,6 +4,11 @@
   "instructions": [
     ".workdev-memory.md"
   ],
+  "skills": {
+    "paths": [
+      "{env:WORKDEV_HARNESS_HOME}/skills"
+    ]
+  },
   "permissions": [
     {
       "action": "execute",
@@ -44,6 +49,11 @@
       "action": "external_directory",
       "resource": "*",
       "effect": "deny"
+    },
+    {
+      "action": "external_directory",
+      "resource": "{env:WORKDEV_HARNESS_HOME}/skills/*",
+      "effect": "allow"
     }
   ],
   "mcp": {
@@ -57,7 +67,27 @@
         ],
         "codemode": false,
         "environment": {
-          "BUN_INSTALL_CACHE_DIR": "/home/claudio-luiz-xavier-nunes/.dsh/bot/workspace/harness/.home/cache/bunx"
+          "BUN_INSTALL_CACHE_DIR": "{env:WORKDEV_HARNESS_HOME}/.home/cache/bunx"
+        }
+      },
+      "fetch": {
+        "type": "local",
+        "command": ["uvx", "mcp-server-fetch"],
+        "codemode": false,
+        "environment": {
+          "UV_CACHE_DIR": "{env:WORKDEV_HARNESS_HOME}/.home/cache/uv",
+          "XDG_CACHE_HOME": "{env:WORKDEV_HARNESS_HOME}/.home/cache",
+          "XDG_DATA_HOME": "{env:WORKDEV_HARNESS_HOME}/.home/share"
+        }
+      },
+      "time": {
+        "type": "local",
+        "command": ["uvx", "mcp-server-time", "--local-timezone", "America/Sao_Paulo"],
+        "codemode": false,
+        "environment": {
+          "UV_CACHE_DIR": "{env:WORKDEV_HARNESS_HOME}/.home/cache/uv",
+          "XDG_CACHE_HOME": "{env:WORKDEV_HARNESS_HOME}/.home/cache",
+          "XDG_DATA_HOME": "{env:WORKDEV_HARNESS_HOME}/.home/share"
         }
       }
     }

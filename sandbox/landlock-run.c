@@ -136,12 +136,14 @@ static char **build_env(const char *root, const char *home, const char *tmp,
                         const char *harness) {
   char pathbuf[PATH_MAX * 2];
   if (harness && *harness)
-    snprintf(pathbuf, sizeof(pathbuf), "%s/.bun/bin:/usr/local/bin:/usr/bin:/bin",
-             harness);
+    snprintf(pathbuf, sizeof(pathbuf),
+             "%s/skills/.venv/bin:%s/.bun/bin:/usr/local/bin:/usr/bin:/bin",
+             harness, harness);
   else
     snprintf(pathbuf, sizeof(pathbuf), "/usr/local/bin:/usr/bin:/bin");
   const char *fmt[] = {
       "PATH=%s",           "HOME=%s",          "TMPDIR=%s",
+      "NODE_PATH=%s",
       "LANG=C.UTF-8",      "LC_ALL=C.UTF-8",   "TERM=dumb",
       "CI=1",              "NO_COLOR=1",       "FORCE_COLOR=0",
       "PAGER=cat",         "GIT_PAGER=cat",    "GH_PAGER=cat",
@@ -167,6 +169,12 @@ static char **build_env(const char *root, const char *home, const char *tmp,
   for (size_t i = 0; i < n; i++) {
     if (strcmp(fmt[i], "PATH=%s") == 0)
       ADD("PATH=%s", pathbuf);
+    else if (strcmp(fmt[i], "NODE_PATH=%s") == 0) {
+      if (harness && *harness)
+        ADD("NODE_PATH=%s/skills/node_modules", harness);
+      else
+        ADD("NODE_PATH=");
+    }
     else if (strcmp(fmt[i], "HOME=%s") == 0)
       ADD("HOME=%s", home);
     else if (strcmp(fmt[i], "TMPDIR=%s") == 0)
@@ -732,6 +740,10 @@ int main(int argc, char **argv) {
   add_rule(ruleset, "/dev/random", LANDLOCK_ACCESS_FS_READ_FILE, handled);
   if (harness[0] && is_dir(bun_dir))
     add_rule(ruleset, bun_dir, DIR_RO_RIGHTS, handled);
+  char skills_dir[PATH_MAX] = "";
+  if (harness[0]) snprintf(skills_dir, sizeof(skills_dir), "%s/skills", harness);
+  if (skills_dir[0] && is_dir(skills_dir))
+    add_rule(ruleset, skills_dir, DIR_RO_RIGHTS, handled);
   int pr = add_rule(ruleset, realroot, handled, handled);
   if (pr != 0) {
     fprintf(stderr, "landlock-run: não consegui liberar o projeto %s\n",
