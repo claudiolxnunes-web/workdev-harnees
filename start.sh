@@ -54,6 +54,30 @@ if [ -f "$SKILLS/package.json" ] && [ ! -d "$SKILLS/node_modules" ]; then
     echo "AVISO: não instalou as dependências Node das skills." >&2
 fi
 
+# 0d) Cline CLI (instalado sob demanda em .home/cline; config/estado ficam aqui)
+CLINE_DIR="$H/.home/cline"
+if [ ! -f "$CLINE_DIR/node_modules/cline/bin/cline" ]; then
+  if command -v npm >/dev/null 2>&1; then
+    echo "instalando Cline CLI em .home/cline…"
+    mkdir -p "$CLINE_DIR" "$H/.home/cache/npm"
+    ( NPM_CONFIG_CACHE="$H/.home/cache/npm" npm install --prefix "$CLINE_DIR" --no-audit --no-fund cline ) || \
+      echo "AVISO: não instalou o Cline CLI." >&2
+  else
+    echo "AVISO: npm ausente; Cline CLI não instalado." >&2
+  fi
+fi
+if [ -f "$CLINE_DIR/node_modules/cline/bin/cline" ]; then
+  mkdir -p "$CLINE_DIR/bin" "$CLINE_DIR/config" "$CLINE_DIR/data"
+  cat > "$CLINE_DIR/bin/cline" <<'WRAP'
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+exec node "$ROOT/node_modules/cline/bin/cline" --config "$ROOT/config" --data-dir "$ROOT/data" "$@"
+WRAP
+  chmod 0755 "$CLINE_DIR/bin/cline"
+  export PATH="$CLINE_DIR/bin:$PATH"
+fi
+
 export XDG_DATA_HOME="$H/.home/share"
 export XDG_CONFIG_HOME="$H/.home/config"
 export XDG_CACHE_HOME="$H/.home/cache"
