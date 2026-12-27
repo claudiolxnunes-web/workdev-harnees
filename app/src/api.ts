@@ -108,7 +108,6 @@ export const api = {
       await request<{ data: SessionInfo }>("/api/session", {
         method: "POST",
         body: JSON.stringify({
-          title: "Nova sessão",
           model,
           ...(agent ? { agent } : {}),
           location: { directory },
@@ -156,8 +155,27 @@ export type PreviewStatus = {
 
 export const preview = {
   status: () => request<PreviewStatus>("/preview/status"),
+  setProject: (dir: string) =>
+    request<{ ok: boolean; projectRoot: string }>("/preview/project", {
+      method: "POST",
+      body: JSON.stringify({ dir }),
+    }),
   start: (dir: string) => request<PreviewStatus>("/preview/start", { method: "POST", body: JSON.stringify({ dir }) }),
   stop: () => request<PreviewStatus>("/preview/stop", { method: "POST", body: JSON.stringify({}) }),
+}
+
+export const projects = {
+  list: (path: string) => request<FsListing>(`/preview/projects/list?path=${encodeURIComponent(path)}`),
+}
+
+export const agentConfig = {
+  getModel: (name: string) =>
+    request<{ agent: string; model: string | null }>(`/preview/agent-model?agent=${encodeURIComponent(name)}`),
+  setModel: (name: string, model: string) =>
+    request<{ ok: boolean; agent: string; model: string }>("/preview/agent-model", {
+      method: "POST",
+      body: JSON.stringify({ agent: name, model }),
+    }),
 }
 
 export const files = {
@@ -168,19 +186,39 @@ export const files = {
 }
 
 export type GitFile = { path: string; code: string; status: string }
-export type GitCommit = { hash: string; short: string; subject: string; date: string; author: string }
+export type GitCommit = { id?: string; hash: string; short: string; subject: string; date: string; author: string }
 export type GitStatus = { repo: boolean; branch: string | null; files: GitFile[] }
 export type GitLog = { repo: boolean; commits: GitCommit[] }
+export type RestoreFile = { path: string; status: "M" | "A" | "D"; action: string }
+export type RollbackPreview = { ok: boolean; hash: string; short: string; subject?: string; files: RestoreFile[] }
+export type RollbackResult = {
+  ok: boolean
+  hash?: string
+  short?: string
+  backup?: { id: string; hash: string; short: string }
+  lost?: RestoreFile[]
+  branch?: string | null
+  files?: GitFile[]
+  needsConfirm?: boolean
+}
 
 export const git = {
   status: (dir: string) => request<GitStatus>(`/preview/git/status?dir=${encodeURIComponent(dir)}`),
   log: (dir: string) => request<GitLog>(`/preview/git/log?dir=${encodeURIComponent(dir)}`),
   diff: (dir: string) => request<{ repo: boolean; diff: string }>(`/preview/git/diff?dir=${encodeURIComponent(dir)}`),
   checkpoint: (dir: string, message: string) =>
-    request<{ ok: boolean; hash: string | null; message: string }>("/preview/git/checkpoint", {
+    request<{ ok: boolean; id?: string; hash: string | null; message: string }>("/preview/git/checkpoint", {
       method: "POST",
       body: JSON.stringify({ dir, message }),
     }),
-  rollback: (dir: string, hash: string) =>
-    request<{ ok: boolean }>("/preview/git/rollback", { method: "POST", body: JSON.stringify({ dir, hash }) }),
+  rollbackPreview: (dir: string, hash: string) =>
+    request<RollbackPreview>("/preview/git/rollback-preview", {
+      method: "POST",
+      body: JSON.stringify({ dir, hash }),
+    }),
+  rollback: (dir: string, hash: string, confirm = false) =>
+    request<RollbackResult>("/preview/git/rollback", {
+      method: "POST",
+      body: JSON.stringify({ dir, hash, confirm }),
+    }),
 }

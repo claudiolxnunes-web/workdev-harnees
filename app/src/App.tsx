@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
+  agentConfig,
   api,
   files,
   git,
   preview,
+  projects,
   setDirectory,
   WORKSPACE,
   type AgentInfo,
@@ -19,6 +21,8 @@ import {
   type PermissionRequest,
   type PluginInfo,
   type PreviewStatus,
+  type RestoreFile,
+  type RollbackPreview,
   type SelectedElement,
   type SessionInfo,
   type SkillInfo,
@@ -30,6 +34,9 @@ const MODEL_STORAGE = "workdev.model"
 const SESSION_STORAGE = "workdev.session"
 const PROJECT_STORAGE = "workdev.project"
 const AGENT_STORAGE = "workdev.agent"
+const MAX_RIGHT_STORAGE = "workdev.rightMax"
+// O preview é servido numa origem própria (porta 8790), separada do app (5273).
+const PREVIEW_ORIGIN = "http://127.0.0.1:8790"
 
 type Capabilities = {
   skills: SkillInfo[]
@@ -372,8 +379,15 @@ function CapabilitiesPane({
   )
 }
 
-function outcomeOf(s: SessionInfo, running: boolean) {
+type Verdict = "APROVADO" | "REPROVADO"
+
+function outcomeOf(s: SessionInfo, running: boolean, verdict?: Verdict) {
   if (running) return { label: "Executando", tone: "running" }
+  if (verdict) {
+    return verdict === "APROVADO"
+      ? { label: "Revisão: APROVADO", tone: "approved" }
+      : { label: "Revisão: REPROVADO", tone: "rejected" }
+  }
   if (s.outcome === "succeeded") return { label: "Concluído", tone: "done" }
   if (s.outcome === "failed") return { label: "Falhou", tone: "failed" }
   if (s.outcome === "interrupted") return { label: "Interrompido", tone: "interrupted" }
@@ -387,6 +401,7 @@ function TaskNode({
   depth,
   currentId,
   onSelect,
+  verdicts,
 }: {
   session: SessionInfo
   active: Record<string, { type: string }>
@@ -394,11 +409,14 @@ function TaskNode({
   depth: number
   currentId: string | null
   onSelect: (id: string) => void
+  verdicts: Record<string, Verdict>
 }) {
   const running = !!active[session.id]
   const children = childrenOf.get(session.id) ?? []
   const waiting = !running && anyRunningInTree(childrenOf, active, session.id)
-  const status = waiting ? { label: "Aguardando subagente", tone: "waiting" } : outcomeOf(session, running)
+  const status = waiting
+    ? { label: "Aguardando subagente", tone: "waiting" }
+    : outcomeOf(session, running, verdicts[session.id])
   const agentLabel = depth === 0 ? "Agente principal" : session.agent ?? "Subagente"
   return (
     <div className="task-node">
@@ -431,6 +449,7 @@ function TaskNode({
               depth={depth + 1}
               currentId={currentId}
               onSelect={onSelect}
+              verdicts={verdicts}
             />
           ))}
         </div>
@@ -454,17 +473,19 @@ function TaskGraph({
   childrenOf,
   currentId,
   onSelect,
+  verdicts,
 }: {
   root: SessionInfo
   active: Record<string, { type: string }>
   childrenOf: Map<string, SessionInfo[]>
   currentId: string | null
   onSelect: (id: string) => void
+  verdicts: Record<string, Verdict>
 }) {
   const nodes: { s: SessionInfo; depth: number; x: number; y: number }[] = []
   let leaf = 0
-  const rowH = 84
-  const colW = 200
+  const rowH = 96
+  const colW = 220
   const walk = (s: SessionInfo, depth: number): number => {
     const kids = childrenOf.get(s.id) ?? []
     if (kids.length === 0) {
@@ -500,30 +521,38 @@ function TaskGraph({
             key={a.s.id + b.s.id}
             className="tg-edge"
             markerEnd="url(#tg-arrow)"
-            d={`M ${a.x} ${a.y + 24} C ${a.x} ${(a.y + b.y) / 2}, ${b.x} ${(a.y + b.y) / 2}, ${b.x} ${b.y - 24}`}
+            d={`M ${a.x} ${a.y + 30} C ${a.x} ${(a.y + b.y) / 2}, ${b.x} ${(a.y + b.y) / 2}, ${b.x} ${b.y - 30}`}
           />
         ))}
         {nodes.map((n) => {
           const running = !!active[n.s.id]
           const waiting = !running && anyRunningInTree(childrenOf, active, n.s.id)
-          const status = waiting ? { label: "Aguardando", tone: "waiting" } : outcomeOf(n.s, running)
+          const verdict = verdicts[n.s.id]
+          const status = waiting
+            ? { label: "Aguardando", tone: "waiting" }
+            : outcomeOf(n.s, running, verdict)
           const label = n.depth === 0 ? "Agente principal" : n.s.agent ?? "Subagente"
           const title = n.s.title || "(sem título)"
           return (
             <g
               key={n.s.id}
               className={`tg-node ${status.tone} ${n.s.id === currentId ? "current" : ""}`}
-              transform={`translate(${n.x - 90}, ${n.y - 24})`}
+              transform={`translate(${n.x - 100}, ${n.y - 30})`}
               onClick={() => onSelect(n.s.id)}
             >
-              <rect width="180" height="48" rx="8" />
+              <rect width="200" height="60" rx="8" />
               <text x="10" y="19" className="tg-agent">
                 {label}
               </text>
               <text x="10" y="36" className="tg-title">
-                {title.length > 25 ? `${title.slice(0, 25)}…` : title}
+                {title.length > 27 ? `${title.slice(0, 27)}…` : title}
               </text>
-              <circle cx="168" cy="14" r="4" className={`tg-dot ${status.tone}`} />
+              {!running && verdict && (
+                <text x="10" y="51" className={`tg-verdict ${status.tone}`}>
+                  {verdict}
+                </text>
+              )}
+              <circle cx="188" cy="14" r="4" className={`tg-dot ${status.tone}`} />
             </g>
           )
         })}
@@ -565,6 +594,8 @@ export default function App() {
 
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [agent, setAgent] = useState<string>(() => localStorage.getItem(AGENT_STORAGE) || "orquestrador")
+  const [revisorModel, setRevisorModel] = useState<string>("")
+  const [revisorNote, setRevisorNote] = useState("")
   const [live, setLive] = useState<LiveBlock | null>(null)
   const [activity, setActivity] = useState("")
   const [inspectOn, setInspectOn] = useState(false)
@@ -579,6 +610,12 @@ export default function App() {
   const [memValue, setMemValue] = useState("")
   const [memSaving, setMemSaving] = useState(false)
   const [memNote, setMemNote] = useState("")
+  const [maxRight, setMaxRight] = useState<boolean>(() => localStorage.getItem(MAX_RIGHT_STORAGE) === "1")
+  const [verdicts, setVerdicts] = useState<Record<string, Verdict>>({})
+  const verdictTried = useRef<Set<string>>(new Set())
+  const [rollbackPlan, setRollbackPlan] = useState<RollbackPreview | null>(null)
+  const [rollbackBusy, setRollbackBusy] = useState(false)
+  const [restoreNote, setRestoreNote] = useState("")
 
   const sessionRef = useRef<string | null>(null)
   sessionRef.current = sessionId
@@ -654,9 +691,26 @@ export default function App() {
   }
 
   async function rollbackTo(hash: string) {
-    if (!window.confirm("Restaurar o projeto para este checkpoint? As mudanças não salvas serão perdidas.")) return
     try {
-      await git.rollback(projectDir, hash)
+      const plan = await git.rollbackPreview(projectDir, hash)
+      setRestoreNote("")
+      setRollbackPlan(plan)
+    } catch (e) {
+      setGitError(String(e))
+    }
+  }
+
+  async function confirmRollback() {
+    if (!rollbackPlan || rollbackBusy) return
+    setRollbackBusy(true)
+    try {
+      const result = await git.rollback(projectDir, rollbackPlan.hash, true)
+      setRollbackPlan(null)
+      setRestoreNote(
+        result.backup
+          ? `Restaurado para ${result.short}. Backup do estado anterior salvo em ${result.backup.short}.`
+          : `Restaurado para ${result.short}.`,
+      )
       setTree({})
       setFile(null)
       setEditValue("")
@@ -666,6 +720,9 @@ export default function App() {
       setReloadKey((k) => k + 1)
     } catch (e) {
       setGitError(String(e))
+      setRollbackPlan(null)
+    } finally {
+      setRollbackBusy(false)
     }
   }
 
@@ -730,6 +787,7 @@ export default function App() {
   useEffect(() => {
     let cancelled = false
     setDirectory(projectDir)
+    preview.setProject(projectDir).catch(() => {})
     ;(async () => {
       try {
         let list = await api.models()
@@ -966,6 +1024,8 @@ export default function App() {
   // Seleção de elemento no preview (inspector injetado).
   useEffect(() => {
     function onMessage(e: MessageEvent) {
+      if (e.origin !== PREVIEW_ORIGIN) return
+      if (e.source !== previewRef.current?.contentWindow) return
       const d = e.data
       if (!d || d.source !== "workdev-preview") return
       if (d.type === "selected" && d.element) {
@@ -1013,6 +1073,56 @@ export default function App() {
     return () => clearInterval(timer)
   }, [refreshActive, refreshSessions])
 
+  // Modelo do revisor (frontmatter do agente) — listado e trocável pelo usuário.
+  useEffect(() => {
+    agentConfig
+      .getModel("revisor")
+      .then((r) => setRevisorModel(r.model ?? ""))
+      .catch(() => {})
+  }, [])
+
+  async function changeRevisorModel(key: string) {
+    setRevisorNote("salvando…")
+    try {
+      const r = await agentConfig.setModel("revisor", key)
+      setRevisorModel(r.model)
+      setRevisorNote("salvo ✓ (vale para as próximas revisões)")
+    } catch (e) {
+      setRevisorNote(String(e))
+    }
+  }
+
+  // Veredito do revisor (APROVADO/REPROVADO) lido da última resposta da sessão do revisor.
+  useEffect(() => {
+    for (const s of sessions) {
+      if (s.agent !== "revisor" || active[s.id] || verdicts[s.id] || verdictTried.current.has(s.id)) continue
+      verdictTried.current.add(s.id)
+      api
+        .messages(s.id)
+        .then((msgs) => {
+          let found: Verdict | null = null
+          for (const m of [...msgs].reverse()) {
+            if (m.type !== "assistant") continue
+            const text = (m.content ?? [])
+              .filter((p: any) => p.type === "text")
+              .map((p: any) => p.text ?? "")
+              .join("\n")
+            const match =
+              text.match(/RESULTADO\s*:\s*(APROVADO|REPROVADO)\b/i) ??
+              text.match(/\b(APROVADO|REPROVADO)\b/)
+            if (match) {
+              found = match[1].toUpperCase() as Verdict
+              break
+            }
+          }
+          if (found) setVerdicts((prev) => ({ ...prev, [s.id]: found }))
+        })
+        .catch(() => {
+          verdictTried.current.delete(s.id)
+        })
+    }
+  }, [sessions, active, verdicts])
+
   const childrenOf = useMemo(() => {
     const map = new Map<string, SessionInfo[]>()
     for (const s of sessions) {
@@ -1053,7 +1163,10 @@ export default function App() {
   function toggleInspect() {
     const next = !inspectOn
     setInspectOn(next)
-    previewRef.current?.contentWindow?.postMessage({ source: "workdev-harness", type: "inspect", active: next }, "*")
+    previewRef.current?.contentWindow?.postMessage(
+      { source: "workdev-harness", type: "inspect", active: next },
+      PREVIEW_ORIGIN,
+    )
   }
 
   async function send() {
@@ -1185,7 +1298,7 @@ export default function App() {
 
   async function openPicker(start?: string) {
     try {
-      setPicker(await files.list(start || projectDir))
+      setPicker(await projects.list(start || projectDir))
     } catch (e) {
       setError(String(e))
     }
@@ -1202,6 +1315,9 @@ export default function App() {
     setFile(null)
     setEditValue("")
     setSavedNote("")
+    setGitState(null)
+    setRestoreNote("")
+    setRollbackPlan(null)
     setRightTab("preview")
     setPicker(null)
     try {
@@ -1209,6 +1325,12 @@ export default function App() {
         setPreviewState(await preview.stop())
       }
     } catch {}
+    try {
+      await preview.setProject(dir)
+    } catch (e) {
+      setError(String(e))
+      return
+    }
     try {
       const [list] = await Promise.all([api.models(), api.agents().then(setAgents)])
       setModels(list)
@@ -1256,7 +1378,7 @@ export default function App() {
   }
 
   return (
-    <div className="app">
+    <div className={`app ${maxRight ? "right-max" : ""}`}>
       <aside className="sidebar">
         <div className="brand">
           WorkDev <span>Harness</span>
@@ -1281,6 +1403,33 @@ export default function App() {
               </span>
             </button>
           ))}
+        </div>
+
+        <div className="revisor-model">
+          <div className="revisor-model-head">
+            <label htmlFor="revisor-model">Modelo do revisor</label>
+            {revisorNote && <span>{revisorNote}</span>}
+          </div>
+          <select
+            id="revisor-model"
+            className="model-select"
+            value={revisorModel}
+            onChange={(e) => changeRevisorModel(e.target.value)}
+          >
+            {revisorModel === "" && <option value="">(herda do orquestrador)</option>}
+            {[...groups.entries()].map(([provider, list]) => (
+              <optgroup key={provider} label={provider}>
+                {list.map((m) => (
+                  <option key={modelKey(m)} value={modelKey(m)}>
+                    {m.name || m.id}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
+          {revisorModel !== "" && model && revisorModel === modelKey(model) && (
+            <span className="revisor-warn">igual ao modelo desta sessão (executor usa deepseek/deepseek-flash)</span>
+          )}
         </div>
 
         <div className="workspace" title={projectDir}>
@@ -1642,6 +1791,19 @@ export default function App() {
               {file && <span className="file-size">{(file.size / 1024).toFixed(1)} KB</span>}
             </div>
           )}
+          <button
+            className={`btn small right-expand ${maxRight ? "primary" : ""}`}
+            title={maxRight ? "Reduzir painel direito" : "Expandir painel direito para toda a largura"}
+            onClick={() => {
+              setMaxRight((v) => {
+                const next = !v
+                localStorage.setItem(MAX_RIGHT_STORAGE, next ? "1" : "0")
+                return next
+              })
+            }}
+          >
+            {maxRight ? "⤡" : "⤢"}
+          </button>
         </div>
         {rightTab === "preview" ? (
           <>
@@ -1654,13 +1816,13 @@ export default function App() {
                 <iframe
                   ref={previewRef}
                   key={`${previewState.url}-${reloadKey}`}
-                  src="/preview/inspect"
+                  src={`${PREVIEW_ORIGIN}/inspect`}
                   title="Preview"
                   onLoad={() => {
                     if (inspectOn) {
                       previewRef.current?.contentWindow?.postMessage(
                         { source: "workdev-harness", type: "inspect", active: true },
-                        "*",
+                        PREVIEW_ORIGIN,
                       )
                     }
                   }}
@@ -1690,6 +1852,7 @@ export default function App() {
                     childrenOf={childrenOf}
                     currentId={sessionId}
                     onSelect={setSessionId}
+                    verdicts={verdicts}
                   />
                   {subagents.length === 0 && (
                     <div className="task-empty">
@@ -1706,6 +1869,7 @@ export default function App() {
                     depth={0}
                     currentId={sessionId}
                     onSelect={setSessionId}
+                    verdicts={verdicts}
                   />
                   {subagents.length === 0 && (
                     <div className="task-empty">
@@ -1728,6 +1892,7 @@ export default function App() {
         ) : rightTab === "git" ? (
           <div className="git-pane">
             {gitError && <div className="preview-error">{gitError}</div>}
+            {restoreNote && <div className="memory-note">{restoreNote}</div>}
             {gitLoading && !gitState ? (
               <div className="hint">Carregando Git…</div>
             ) : gitState ? (
@@ -1873,6 +2038,61 @@ export default function App() {
           </div>
         )}
       </section>
+
+      {rollbackPlan && (
+        <div
+          className="picker-overlay"
+          onClick={() => {
+            if (!rollbackBusy) setRollbackPlan(null)
+          }}
+        >
+          <div className="picker rollback-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="picker-head">
+              <strong>
+                Restaurar checkpoint {rollbackPlan.short}
+                {rollbackPlan.subject ? ` — ${rollbackPlan.subject}` : ""}
+              </strong>
+              <button
+                className="btn small"
+                onClick={() => !rollbackBusy && setRollbackPlan(null)}
+                disabled={rollbackBusy}
+              >
+                ×
+              </button>
+            </div>
+            <div className="rollback-info">
+              <p>
+                O estado atual do projeto (incluindo arquivos não commitados) será salvo em um backup
+                antes da restauração.
+              </p>
+              <p className="rollback-title">O que será perdido:</p>
+              {rollbackPlan.files.length === 0 ? (
+                <div className="hint">Nenhuma alteração — o projeto já está igual a este checkpoint.</div>
+              ) : (
+                <ul className="rollback-files">
+                  {rollbackPlan.files.map((f: RestoreFile) => (
+                    <li key={`${f.status}:${f.path}`}>
+                      <code>{f.status}</code> {f.path} — <span className="hint">{f.action}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <p className="hint">
+                A branch atual não é alterada. Arquivos ignorados, .env e chaves não entram no checkpoint nem
+                são apagados.
+              </p>
+            </div>
+            <div className="picker-actions">
+              <button className="btn" onClick={() => setRollbackPlan(null)} disabled={rollbackBusy}>
+                Cancelar
+              </button>
+              <button className="btn danger" onClick={confirmRollback} disabled={rollbackBusy}>
+                {rollbackBusy ? "Restaurando…" : "Restaurar agora"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
