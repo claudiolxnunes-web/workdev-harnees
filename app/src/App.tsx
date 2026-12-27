@@ -1149,10 +1149,12 @@ export default function App() {
   )
   const agentOptions = useMemo(() => {
     const list = agents.filter(
-      (a) => (a.mode === "primary" || a.mode === "all") && !["compaction", "title", "summary"].includes(a.id),
+      (a) =>
+        ((a.mode === "primary" || a.mode === "all") && !["compaction", "title", "summary"].includes(a.id)) ||
+        a.id === "revisor",
     )
     if (agent && !list.some((a) => a.id === agent)) list.push({ id: agent, mode: "primary" })
-    const order = ["orquestrador", "build", "plan"]
+    const order = ["orquestrador", "build", "revisor", "plan"]
     return [...list].sort((a, b) => {
       const ia = order.indexOf(a.id)
       const ib = order.indexOf(b.id)
@@ -1491,18 +1493,32 @@ export default function App() {
                 </optgroup>
               ))}
             </select>
-            <select
-              className="model-select agent-select"
-              value={agent}
-              onChange={(e) => changeAgent(e.target.value)}
-              title="Agente"
-            >
-              {agentOptions.map((a) => (
-                <option key={a.id} value={a.id} title={a.description}>
-                  {a.id}
-                </option>
-              ))}
-            </select>
+            <div className="agent-switch" role="group" aria-label="Agente">
+              {agentOptions.map((a) => {
+                const label =
+                  a.id === "orquestrador"
+                    ? "Orquestrador"
+                    : a.id === "build"
+                      ? "Build"
+                      : a.id === "revisor"
+                        ? "Revisor"
+                        : a.id === "plan"
+                          ? "Plan"
+                          : a.id
+                return (
+                  <button
+                    key={a.id}
+                    type="button"
+                    className={`agent-option ${agent === a.id ? "active" : ""}`}
+                    onClick={() => changeAgent(a.id)}
+                    title={a.description || a.id}
+                    aria-pressed={agent === a.id}
+                  >
+                    {label}
+                  </button>
+                )
+              })}
+            </div>
             <span className={`dot ${subtreeRuns ? "running" : "idle"}`} title={subtreeRuns ? "executando" : "ocioso"} />
           </div>
         </header>
