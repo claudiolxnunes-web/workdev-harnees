@@ -60,20 +60,25 @@ function readAgentModel(name: string) {
   return { agent: name, model }
 }
 
-/** Só troca a linha `model:` do frontmatter; o restante do arquivo fica intacto. */
+/** Só troca (ou remove, se vazio) a linha `model:` do frontmatter; o restante do arquivo fica intacto. */
 function writeAgentModel(name: string, model: string) {
-  if (!MODEL_REF.test(model)) throw new Error("Modelo inválido (use provider/modelo).")
+  if (model && !MODEL_REF.test(model)) throw new Error("Modelo inválido (use provider/modelo).")
   const file = agentConfigPath(name)
   const text = readFileSync(file, "utf8")
   const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)
   if (!m) throw new Error("Agente sem frontmatter.")
   let fm = m[1]
-  if (/^model:\s*.*$/m.test(fm)) fm = fm.replace(/^model:\s*.*$/m, `model: ${model}`)
-  else fm = fm.replace(/^mode:\s*.*$/m, (line) => `${line}\nmodel: ${model}`)
-  if (!/^model:/m.test(fm)) fm += `\nmodel: ${model}`
+  if (!model) {
+    fm = fm.replace(/^model:[^\n]*\n?/m, "").replace(/\n+$/, "")
+  } else if (/^model:\s*.*$/m.test(fm)) {
+    fm = fm.replace(/^model:\s*.*$/m, `model: ${model}`)
+  } else {
+    fm = fm.replace(/^mode:\s*.*$/m, (line) => `${line}\nmodel: ${model}`)
+    if (!/^model:/m.test(fm)) fm += `\nmodel: ${model}`
+  }
   const updated = text.slice(0, m.index) + `---\n${fm}\n---` + text.slice(m.index + m[0].length)
   writeFileSync(file, updated, "utf8")
-  return { ok: true, agent: name, model }
+  return { ok: true, agent: name, model: model || null }
 }
 
 function realOrThrow(raw: string): string {
@@ -829,7 +834,7 @@ const server = Bun.serve({
         if (req.method === "GET") return json(readAgentModel(agent))
         if (req.method === "POST") {
           const body = (await req.json().catch(() => ({}))) as { agent?: string; model?: string }
-          if (!body.model) return json({ error: "Informe { agent, model }." }, 400)
+          if (typeof body.model !== "string") return json({ error: "Informe { agent, model } (string vazia = padrão)." }, 400)
           return json(writeAgentModel(body.agent || "revisor", body.model))
         }
         return json({ error: "Método não permitido." }, 405)

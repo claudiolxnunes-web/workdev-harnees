@@ -1749,3 +1749,25 @@ pre {
   font-size: 10px;
   line-height: 1.3;
 }
+
+/* Seletor de modelo por função (orquestrador, planejador, executor, revisor) */
+.role-model-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.role-model-row > span {
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.role-model-row select {
+  width: 100%;
+  max-width: none;
+}
+.role-hint {
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.3;
+}

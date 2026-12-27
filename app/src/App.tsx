@@ -35,6 +35,13 @@ const SESSION_STORAGE = "workdev.session"
 const PROJECT_STORAGE = "workdev.project"
 const AGENT_STORAGE = "workdev.agent"
 const MAX_RIGHT_STORAGE = "workdev.rightMax"
+// Funções do fluxo e o agente que as executa (o modelo de cada um fica no .md do agente).
+const ROLE_AGENTS: { id: string; label: string }[] = [
+  { id: "orquestrador", label: "Orquestrador" },
+  { id: "planejador", label: "Planejador" },
+  { id: "executor", label: "Executor" },
+  { id: "revisor", label: "Revisor" },
+]
 // O preview é servido numa origem própria (porta 8790), separada do app (5273).
 const PREVIEW_ORIGIN = "http://127.0.0.1:8790"
 
@@ -594,8 +601,8 @@ export default function App() {
 
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [agent, setAgent] = useState<string>(() => localStorage.getItem(AGENT_STORAGE) || "orquestrador")
-  const [revisorModel, setRevisorModel] = useState<string>("")
-  const [revisorNote, setRevisorNote] = useState("")
+  const [roleModels, setRoleModels] = useState<Record<string, string>>({})
+  const [roleNote, setRoleNote] = useState("")
   const [live, setLive] = useState<LiveBlock | null>(null)
   const [activity, setActivity] = useState("")
   const [inspectOn, setInspectOn] = useState(false)
@@ -1073,22 +1080,28 @@ export default function App() {
     return () => clearInterval(timer)
   }, [refreshActive, refreshSessions])
 
-  // Modelo do revisor (frontmatter do agente) — listado e trocável pelo usuário.
+  // Modelo de cada função (frontmatter do agente) — listado e trocável pelo usuário.
   useEffect(() => {
-    agentConfig
-      .getModel("revisor")
-      .then((r) => setRevisorModel(r.model ?? ""))
-      .catch(() => {})
+    Promise.all(
+      ROLE_AGENTS.map(async ({ id }) => {
+        try {
+          const r = await agentConfig.getModel(id)
+          return [id, r.model ?? ""] as const
+        } catch {
+          return [id, ""] as const
+        }
+      }),
+    ).then((entries) => setRoleModels(Object.fromEntries(entries)))
   }, [])
 
-  async function changeRevisorModel(key: string) {
-    setRevisorNote("salvando…")
+  async function changeRoleModel(id: string, key: string) {
+    setRoleNote("salvando…")
     try {
-      const r = await agentConfig.setModel("revisor", key)
-      setRevisorModel(r.model)
-      setRevisorNote("salvo ✓ (vale para as próximas revisões)")
+      const r = await agentConfig.setModel(id, key)
+      setRoleModels((prev) => ({ ...prev, [id]: r.model ?? "" }))
+      setRoleNote("salvo ✓")
     } catch (e) {
-      setRevisorNote(String(e))
+      setRoleNote(String(e))
     }
   }
 
@@ -1407,31 +1420,35 @@ export default function App() {
           ))}
         </div>
 
-        <div className="revisor-model">
+        <div className="revisor-model" aria-label="Modelo por função">
           <div className="revisor-model-head">
-            <label htmlFor="revisor-model">Modelo do revisor</label>
-            {revisorNote && <span>{revisorNote}</span>}
+            <strong>Modelo por função</strong>
+            {roleNote && <span>{roleNote}</span>}
           </div>
-          <select
-            id="revisor-model"
-            className="model-select"
-            value={revisorModel}
-            onChange={(e) => changeRevisorModel(e.target.value)}
-          >
-            {revisorModel === "" && <option value="">(herda do orquestrador)</option>}
-            {[...groups.entries()].map(([provider, list]) => (
-              <optgroup key={provider} label={provider}>
-                {list.map((m) => (
-                  <option key={modelKey(m)} value={modelKey(m)}>
-                    {m.name || m.id}
-                  </option>
+          {ROLE_AGENTS.map(({ id, label }) => (
+            <label key={id} className="role-model-row" title={`Agente ${id} (agents/${id}.md)`}>
+              <span>{label}</span>
+              <select
+                className="model-select"
+                value={roleModels[id] ?? ""}
+                onChange={(e) => changeRoleModel(id, e.target.value)}
+              >
+                <option value="">(padrão do motor)</option>
+                {[...groups.entries()].map(([provider, list]) => (
+                  <optgroup key={provider} label={provider}>
+                    {list.map((m) => (
+                      <option key={modelKey(m)} value={modelKey(m)}>
+                        {m.name || m.id}
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
-              </optgroup>
-            ))}
-          </select>
-          {revisorModel !== "" && model && revisorModel === modelKey(model) && (
-            <span className="revisor-warn">igual ao modelo desta sessão (executor usa deepseek/deepseek-flash)</span>
-          )}
+              </select>
+            </label>
+          ))}
+          <span className="role-hint">
+            Salvo no arquivo de cada agente em agents/; vale para as próximas sessões e subagentes.
+          </span>
         </div>
 
         <div className="workspace" title={projectDir}>
@@ -1493,7 +1510,12 @@ export default function App() {
                 </optgroup>
               ))}
             </select>
-            <div className="agent-switch" role="group" aria-label="Agente">
+            <div
+              className="agent-switch"
+              role="group"
+              aria-label="Agente da sessão"
+              title="Agente desta sessão; o modelo de cada função fica em 'Modelo por função' na barra lateral"
+            >
               {agentOptions.map((a) => {
                 const label =
                   a.id === "orquestrador"

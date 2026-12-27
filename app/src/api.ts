@@ -172,7 +172,7 @@ export const agentConfig = {
   getModel: (name: string) =>
     request<{ agent: string; model: string | null }>(`/preview/agent-model?agent=${encodeURIComponent(name)}`),
   setModel: (name: string, model: string) =>
-    request<{ ok: boolean; agent: string; model: string }>("/preview/agent-model", {
+    request<{ ok: boolean; agent: string; model: string | null }>("/preview/agent-model", {
       method: "POST",
       body: JSON.stringify({ agent: name, model }),
     }),
