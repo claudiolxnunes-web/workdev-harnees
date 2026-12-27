@@ -2,6 +2,7 @@
 name: executor
 description: Executa uma tarefa do plano — edita arquivos e roda comandos (com aprovação) e reporta o resultado
 mode: subagent
+model: deepseek/deepseek-flash
 permissions:
   - action: subagent
     resource: "*"
