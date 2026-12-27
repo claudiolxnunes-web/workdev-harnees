@@ -12,6 +12,13 @@ export PATH="$H/.bun/bin:$PATH"
 SANDBOX_SRC="$H/sandbox/landlock-run.c"
 SANDBOX_BIN="$H/.home/bin/landlock-run"
 mkdir -p "$H/.home/bin"
+# 0b) Wrapper de git: todo git chamado pelo Harness (motor, preview manager, revisor)
+#     ignora hooks/fsmonitor/diff externo/filtros do projeto. Vai antes no PATH.
+install -m 0755 "$H/sandbox/git-wrapper" "$H/.home/bin/git" || {
+  echo "ERRO: não foi possível instalar $H/.home/bin/git (wrapper de git)." >&2
+  exit 1
+}
+export PATH="$H/.home/bin:$H/.bun/bin:$PATH"
 if [ ! -x "$SANDBOX_BIN" ] || [ "$SANDBOX_SRC" -nt "$SANDBOX_BIN" ]; then
   if command -v gcc >/dev/null 2>&1; then
     echo "compilando landlock-run…"

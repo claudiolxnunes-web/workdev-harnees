@@ -10,7 +10,7 @@
  */
 import { Plugin } from "@opencode/plugin"
 import { spawnSync } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -22,34 +22,94 @@ const SENSITIVE = /(^|\/)(\.env(\..*)?|.*\.pem|.*\.key|id_rsa|id_ed25519|credent
 
 type Run = { code: number | null; out: string; error?: string }
 
-function run(cmd: string, args: string[], cwd: string, timeout = 120000): Run {
-  const r = spawnSync(cmd, args, {
-    cwd,
+const GIT_ENV = {
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_OPTIONAL_LOCKS: "0",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_SYSTEM: "/dev/null",
+  GIT_ATTR_NOSYSTEM: "1",
+  GIT_PAGER: "cat",
+  PAGER: "cat",
+  GIT_EDITOR: "false",
+  GIT_SEQUENCE_EDITOR: "false",
+}
+
+function safeGitEnv(): Record<string, string> {
+  return { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: "/nonexistent", ...GIT_ENV }
+}
+
+/** Nomes de filtros definidos pelo .git/config do projeto (inclusive includes), só chaves. */
+function filterNames(dir: string, env: Record<string, string>): string[] {
+  const r = spawnSync("git", ["-C", dir, "config", "--name-only", "--get-regexp", "^filter\\."], {
+    encoding: "utf8",
+    timeout: 5000,
+    env,
+  })
+  const names = new Set<string>()
+  for (const line of (r.stdout ?? "").split("\n")) {
+    const m = line.trim().match(/^filter\.(.+)\.(clean|smudge|process|required)$/)
+    if (m) names.add(m[1])
+  }
+  return [...names]
+}
+
+/** Git do Harness: ignora hooks, fsmonitor, diff externo/textconv e filtros do projeto. */
+function gitSafe(dir: string, args: string[], timeout = 30000): Run {
+  const env = safeGitEnv()
+  const overrides = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesFile=/dev/null", "-c", "core.untrackedCache=false"]
+  for (const name of filterNames(dir, env)) {
+    overrides.push(
+      "-c", `filter.${name}.clean=cat`,
+      "-c", `filter.${name}.smudge=cat`,
+      "-c", `filter.${name}.process=`,
+      "-c", `filter.${name}.required=false`,
+    )
+  }
+  const r = spawnSync("git", ["-C", dir, ...overrides, ...args], {
+    cwd: dir,
     encoding: "utf8",
     timeout,
     maxBuffer: 16 * 1024 * 1024,
-    env: { ...process.env, CI: "1", NO_COLOR: "1", FORCE_COLOR: "0" },
+    env,
   })
   const out = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim()
   return { code: r.status ?? (r.error ? 127 : null), out, error: r.error?.message }
 }
 
-/** Launcher de isolamento (Landlock). Sem ele o build não roda sem sandbox. */
-function launcherPath(): string | undefined {
+type Launcher = { path?: string; error?: string }
+
+function executableFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false
+    accessSync(path, fsConstants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Launcher de isolamento (Landlock). FALHA FECHADA: sem binário válido o build não roda. */
+function launcherPath(): Launcher {
   const fromEnv = process.env.WORKDEV_SANDBOX_BIN
-  if (fromEnv && existsSync(fromEnv)) return fromEnv
+  if (fromEnv !== undefined) {
+    if (!fromEnv.trim()) return { error: "isolamento indisponível: WORKDEV_SANDBOX_BIN está vazio (rode ./start.sh)" }
+    if (!existsSync(fromEnv)) return { error: `isolamento indisponível: WORKDEV_SANDBOX_BIN aponta para caminho inexistente (${fromEnv})` }
+    if (!executableFile(fromEnv)) return { error: `isolamento indisponível: ${fromEnv} não tem permissão de execução` }
+    return { path: fromEnv }
+  }
   const here = dirname(fileURLToPath(import.meta.url))
   const local = resolve(here, "../../../..", ".home/bin/landlock-run")
-  return existsSync(local) ? local : undefined
+  if (!existsSync(local)) return { error: "isolamento indisponível: .home/bin/landlock-run não encontrado (rode ./start.sh)" }
+  if (!executableFile(local)) return { error: `isolamento indisponível: ${local} não tem permissão de execução (rode ./start.sh)` }
+  return { path: local }
 }
 
 /** Executa o build dentro do sandbox: escrita só no projeto aberto, ambiente limpo. */
 function runSandboxed(root: string, cwd: string, cmd: string, args: string[], timeout: number): Run {
   const launcher = launcherPath()
-  if (!launcher) {
-    return { code: null, out: "", error: "isolamento indisponível: .home/bin/landlock-run não encontrado (rode ./start.sh)" }
-  }
-  const r = spawnSync(launcher, ["--root", root, "--", cmd, ...args], {
+  if (!launcher.path) return { code: null, out: "", error: launcher.error ?? "isolamento indisponível" }
+  const r = spawnSync(launcher.path, ["--root", root, "--", cmd, ...args], {
     cwd,
     encoding: "utf8",
     timeout,
@@ -78,22 +138,22 @@ function packageManager(dir: string): { cmd: string; args: string[] } {
 }
 
 function gitEvidence(dir: string): string {
-  const inside = run("git", ["-C", dir, "rev-parse", "--is-inside-work-tree"], dir, 15000)
+  const inside = gitSafe(dir, ["rev-parse", "--is-inside-work-tree"], 15000)
   if (inside.code !== 0) {
     return "## Diff real (git)\n\nO diretório do projeto não é um repositório git; não há diff para coletar."
   }
-  const names = run("git", ["-C", dir, "diff", "--name-only", "HEAD"], dir, 15000)
+  const names = gitSafe(dir, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "HEAD"], 15000)
   const files = names.out.split("\n").map((f) => f.trim()).filter(Boolean).filter((f) => !isSensitive(f))
   const parts: string[] = []
   if (names.code === 0 && files.length > 0) {
-    const d = run("git", ["-C", dir, "diff", "HEAD", "--", ...files], dir, 30000)
+    const d = gitSafe(dir, ["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", ...files], 30000)
     parts.push(`Arquivos alterados (rastreados): ${files.join(", ")}\n\n\`\`\`diff\n${clip(d.out, MAX_DIFF)}\n\`\`\``)
   } else if (names.code !== 0) {
     parts.push(`Não foi possível obter o diff: ${clip(names.out || names.error || "erro desconhecido", 1500)}`)
   } else {
     parts.push("Nenhuma alteração em arquivos rastreados.")
   }
-  const untracked = run("git", ["-C", dir, "ls-files", "--others", "--exclude-standard"], dir, 15000)
+  const untracked = gitSafe(dir, ["ls-files", "--others", "--exclude-standard"], 15000)
   const fresh = untracked.out.split("\n").map((f) => f.trim()).filter(Boolean).filter((f) => !isSensitive(f))
   if (fresh.length > 0) {
     parts.push(
