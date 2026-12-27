@@ -7,7 +7,7 @@ H="$(cd "$(dirname "$0")" && pwd)"
 cd "$H"
 
 export PATH="$H/.bun/bin:$PATH"
-export PATH="$HOME/.local/bin:$PATH"   # uvx (MCPs fetch/time) fica em ~/.local/bin
+export PATH="$HOME/.local/bin:$PATH"   # uvx (MCPs ler_pagina_web/hora_e_fuso) fica em ~/.local/bin
 export WORKDEV_HARNESS_HOME="$H"       # usado no opencode.json via {env:WORKDEV_HARNESS_HOME}
 
 # 0) Launcher de isolamento (Landlock, sem root): compila se preciso.
@@ -64,7 +64,7 @@ export OPENCODE_TEST_HOME="$H/.home"
 PIDS="$H/.home/pids"
 LOGS="$H/.home/logs"
 SECRETS="$H/.home/secrets"
-mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$TMPDIR" "$H/.home/ollama-models" "$PIDS" "$LOGS" "$SECRETS"
+mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$TMPDIR" "$H/.home/ollama-models" "$H/.home/memory" "$PIDS" "$LOGS" "$SECRETS"
 chmod 700 "$SECRETS"
 
 ensure_secret() {

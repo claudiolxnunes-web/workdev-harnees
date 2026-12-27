@@ -70,7 +70,7 @@
           "BUN_INSTALL_CACHE_DIR": "{env:WORKDEV_HARNESS_HOME}/.home/cache/bunx"
         }
       },
-      "fetch": {
+      "ler_pagina_web": {
         "type": "local",
         "command": ["uvx", "mcp-server-fetch"],
         "codemode": false,
@@ -80,7 +80,7 @@
           "XDG_DATA_HOME": "{env:WORKDEV_HARNESS_HOME}/.home/share"
         }
       },
-      "time": {
+      "hora_e_fuso": {
         "type": "local",
         "command": ["uvx", "mcp-server-time", "--local-timezone", "America/Sao_Paulo"],
         "codemode": false,
@@ -88,6 +88,15 @@
           "UV_CACHE_DIR": "{env:WORKDEV_HARNESS_HOME}/.home/cache/uv",
           "XDG_CACHE_HOME": "{env:WORKDEV_HARNESS_HOME}/.home/cache",
           "XDG_DATA_HOME": "{env:WORKDEV_HARNESS_HOME}/.home/share"
+        }
+      },
+      "memoria_entre_sessoes": {
+        "type": "local",
+        "command": ["bunx", "@modelcontextprotocol/server-memory"],
+        "codemode": false,
+        "environment": {
+          "BUN_INSTALL_CACHE_DIR": "{env:WORKDEV_HARNESS_HOME}/.home/cache/bunx",
+          "MEMORY_FILE_PATH": "{env:WORKDEV_HARNESS_HOME}/.home/memory/memoria.jsonl"
         }
       }
     }
