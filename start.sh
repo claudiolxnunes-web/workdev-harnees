@@ -13,11 +13,29 @@ export XDG_CACHE_HOME="$H/.home/cache"
 export XDG_STATE_HOME="$H/.home/state"
 export TMPDIR="$H/.home/tmp"
 export OPENCODE_TEST_HOME="$H/.home"
-export OPENCODE_PASSWORD="${OPENCODE_PASSWORD:-devpass}"
 
 PIDS="$H/.home/pids"
 LOGS="$H/.home/logs"
-mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$TMPDIR" "$H/.home/ollama-models" "$PIDS" "$LOGS"
+SECRETS="$H/.home/secrets"
+mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$TMPDIR" "$H/.home/ollama-models" "$PIDS" "$LOGS" "$SECRETS"
+chmod 700 "$SECRETS"
+
+ensure_secret() {
+  local file="$1"
+  if [ ! -s "$file" ]; then
+    ( umask 077; (openssl rand -hex 24 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n') > "$file" )
+  fi
+  chmod 600 "$file"
+}
+
+ensure_secret "$SECRETS/engine-password"
+ensure_secret "$SECRETS/preview-token"
+
+export OPENCODE_PASSWORD="${OPENCODE_PASSWORD:-$(cat "$SECRETS/engine-password")}"
+export PREVIEW_TOKEN="${PREVIEW_TOKEN:-$(cat "$SECRETS/preview-token")}"
+export APP_ORIGINS="${APP_ORIGINS:-http://127.0.0.1:5273,http://localhost:5273}"
+export WORKSPACE_ROOT="${WORKSPACE_ROOT:-$H/playground}"
+export PROJECTS_ROOT="${PROJECTS_ROOT:-$HOME}"
 
 up() { curl -sf -m 1 "$@" >/dev/null 2>&1; }
 
@@ -34,14 +52,14 @@ if ! up -u "opencode:$OPENCODE_PASSWORD" http://127.0.0.1:4096/api/info; then
     export DEEPSEEK_API_KEY="$DSH_SECRET_DEEPSEEK_API_KEY"
   fi
   echo "subindo engine opencode na 4096…"
-  ( cd "$H/playground" && \
+  ( cd "$WORKSPACE_ROOT" && \
       nohup bun --tsconfig-override="$H/engine/packages/cli/tsconfig.json" \
         "$H/engine/packages/cli/src/index.ts" serve --hostname 127.0.0.1 --port 4096 \
         > "$LOGS/engine.log" 2>&1 & echo $! > "$PIDS/engine.pid" )
 fi
 
-# 3) Preview manager (fs + git + dev server)
-if ! up http://127.0.0.1:8790/health; then
+# 3) Preview manager (fs + git + dev server), com token e limites de projeto
+if ! up -H "x-workdev-token: $PREVIEW_TOKEN" http://127.0.0.1:8790/health; then
   echo "subindo preview manager na 8790…"
   ( cd "$H" && PREVIEW_PORT=8790 nohup bun preview/server.ts > "$LOGS/preview.log" 2>&1 & echo $! > "$PIDS/preview.pid" )
 fi
@@ -56,8 +74,8 @@ sleep 1
 echo
 echo "WorkDev Harness:"
 echo "  app:      http://127.0.0.1:5273"
-echo "  engine:   http://127.0.0.1:4096  (user opencode, senha $OPENCODE_PASSWORD)"
-echo "  preview:  http://127.0.0.1:8790"
+echo "  engine:   http://127.0.0.1:4096  (usuário opencode; senha em .home/secrets/engine-password)"
+echo "  preview:  http://127.0.0.1:8790  (token em .home/secrets/preview-token)"
 echo "  ollama:   http://127.0.0.1:11434"
 echo "  logs:     $LOGS"
 echo "  parar:    ./stop.sh"

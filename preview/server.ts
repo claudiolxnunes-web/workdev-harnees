@@ -2,35 +2,116 @@
 // Sobe o dev server de um projeto (detecta o script dev/preview/start do package.json),
 // captura a URL publicada, guarda logs e permite parar o processo.
 //
-// Rodar: bun preview/server.ts   (porta PREVIEW_PORT, padrão 8790)
+// Segurança: escuta só em 127.0.0.1, exige token (X-WorkDev-Token) em todas as rotas
+// exceto GET /inspect (a página do preview), valida Host e Origin, e limita fs/git ao
+// projeto aberto (com realpath, bloqueando ".." e links simbólicos para fora).
+//
+// Rodar: PREVIEW_TOKEN=... WORKSPACE_ROOT=... bun preview/server.ts
 import { spawn, type ChildProcess } from "node:child_process"
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs"
+import { timingSafeEqual } from "node:crypto"
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { homedir } from "node:os"
-import { basename, dirname, join, resolve, sep } from "node:path"
+import { basename, dirname, extname, join, relative, resolve, sep } from "node:path"
 
 const PORT = Number(process.env.PREVIEW_PORT ?? 8790)
+const TOKEN = process.env.PREVIEW_TOKEN ?? ""
+if (TOKEN.length < 16) {
+  console.error("PREVIEW_TOKEN ausente ou curto (mínimo 16 caracteres).")
+  process.exit(1)
+}
+const APP_ORIGINS = new Set(
+  (process.env.APP_ORIGINS ?? "http://127.0.0.1:5273,http://localhost:5273").split(",").filter(Boolean),
+)
+const ALLOWED_HOST = `127.0.0.1:${PORT}`
 const INSPECTOR_SCRIPT = readFileSync(new URL("./inspector.js", import.meta.url), "utf8")
 const ANSI = /\u001b\[[0-9;?]*[A-Za-z]/g
 const URL_RE = /https?:\/\/(?:localhost|127\.0\.0\.1):\d+\/?/
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const IGNORED = new Set(["node_modules", ".git", "dist", "build", "coverage", ".next", ".turbo", ".cache"])
-const FS_ROOTS = (process.env.FS_ROOTS ?? `${process.cwd()}:${homedir()}`)
-  .split(":")
-  .filter(Boolean)
-  .map((p) => realpathSync(resolve(p)))
+const HARNESS_DIR = resolve(import.meta.dir, "..")
+const AGENT_NAME = /^[a-z0-9_-]{1,40}$/
+const MODEL_REF = /^[a-z0-9._-]+\/[a-z0-9._:@+-]+$/i
 
+function agentConfigPath(name: string) {
+  if (!AGENT_NAME.test(name)) throw new Error("Agente inválido.")
+  const dir = resolve(HARNESS_DIR, ".home", "config", "opencode", "agents")
+  const file = resolve(dir, `${name}.md`)
+  if (!file.startsWith(dir + sep)) throw new Error("Agente inválido.")
+  return file
+}
+
+function readAgentModel(name: string) {
+  const text = readFileSync(agentConfigPath(name), "utf8")
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? ""
+  const model = /^model:\s*(\S+)\s*$/m.exec(fm)?.[1] ?? null
+  return { agent: name, model }
+}
+
+/** Só troca a linha `model:` do frontmatter; o restante do arquivo fica intacto. */
+function writeAgentModel(name: string, model: string) {
+  if (!MODEL_REF.test(model)) throw new Error("Modelo inválido (use provider/modelo).")
+  const file = agentConfigPath(name)
+  const text = readFileSync(file, "utf8")
+  const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)
+  if (!m) throw new Error("Agente sem frontmatter.")
+  let fm = m[1]
+  if (/^model:\s*.*$/m.test(fm)) fm = fm.replace(/^model:\s*.*$/m, `model: ${model}`)
+  else fm = fm.replace(/^mode:\s*.*$/m, (line) => `${line}\nmodel: ${model}`)
+  if (!/^model:/m.test(fm)) fm += `\nmodel: ${model}`
+  const updated = text.slice(0, m.index) + `---\n${fm}\n---` + text.slice(m.index + m[0].length)
+  writeFileSync(file, updated, "utf8")
+  return { ok: true, agent: name, model }
+}
+
+function realOrThrow(raw: string): string {
+  try {
+    return realpathSync(resolve(raw))
+  } catch {
+    throw new Error("Caminho inexistente ou inacessível.")
+  }
+}
+
+const WORKSPACE_ROOT = realOrThrow(process.env.WORKSPACE_ROOT ?? resolve(import.meta.dir, "../playground"))
+const PROJECTS_ROOT = realOrThrow(process.env.PROJECTS_ROOT ?? homedir())
+// Nomes proibidos relativos à raiz verificada (nunca pelo caminho absoluto: o
+// próprio workspace pode viver sob ~/.dsh). `.home` é o diretório de segredos do harness.
+const DENIED_SEGMENTS = new Set([".home", ".dsh", ".ssh", ".gnupg"])
+const PROJECT_DENIED = new Set([".home", ".ssh", ".gnupg"])
+let projectRoot = WORKSPACE_ROOT
+
+function deniedSegment(path: string, names: Set<string> = DENIED_SEGMENTS) {
+  return path.split(/[\\/]/).some((segment) => names.has(segment))
+}
+
+function inside(root: string, real: string) {
+  return real === root || real.startsWith(root + sep)
+}
+
+/** Resolve e valida que o caminho real está dentro do projeto aberto. */
 function ensureAllowed(target: string): string {
-  const real = realpathSync(resolve(target))
-  const ok = FS_ROOTS.some((root) => real === root || real.startsWith(root + sep))
-  if (!ok) throw new Error("Acesso fora das pastas permitidas.")
+  const real = realOrThrow(target)
+  if (!inside(projectRoot, real) || deniedSegment(relative(projectRoot, real))) {
+    throw new Error("Acesso fora do projeto aberto.")
+  }
   return real
 }
 
 function listDir(rawPath: string) {
-  const dir = ensureAllowed(rawPath)
+  const dir = ensureAllowed(rawPath || projectRoot)
   if (!statSync(dir).isDirectory()) throw new Error("O caminho não é uma pasta.")
   const entries = readdirSync(dir, { withFileTypes: true })
-    .filter((e) => !IGNORED.has(e.name))
+    .filter((e) => !IGNORED.has(e.name) && !deniedSegment(e.name))
     .map((e) => {
       const p = join(dir, e.name)
       let size = 0
@@ -48,6 +129,34 @@ function listDir(rawPath: string) {
   return { path: dir, name: basename(dir) || dir, parent, entries }
 }
 
+/** Listagem de pastas permitida apenas para o seletor de projeto (somente diretórios). */
+function listProjects(rawPath: string) {
+  const dir = realOrThrow(rawPath || projectRoot)
+  if (!inside(PROJECTS_ROOT, dir) || deniedSegment(relative(PROJECTS_ROOT, dir), PROJECT_DENIED)) {
+    throw new Error("Acesso fora da pasta de projetos.")
+  }
+  if (!statSync(dir).isDirectory()) throw new Error("O caminho não é uma pasta.")
+  const entries = readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && !IGNORED.has(e.name) && !e.name.startsWith("."))
+    .map((e) => ({ name: e.name, path: join(dir, e.name), type: "dir" as const, size: 0 }))
+    .sort((a, b) => a.name.localeCompare(b.name))
+  const parentRaw = dirname(dir)
+  let parent: string | null = null
+  if (parentRaw !== dir && inside(PROJECTS_ROOT, parentRaw)) parent = parentRaw
+  return { path: dir, name: basename(dir) || dir, parent, entries }
+}
+
+function setProject(rawDir: string) {
+  const dir = realOrThrow(rawDir)
+  if (!inside(PROJECTS_ROOT, dir) || deniedSegment(relative(PROJECTS_ROOT, dir), PROJECT_DENIED)) {
+    throw new Error("Projeto fora da pasta permitida.")
+  }
+  if (!statSync(dir).isDirectory()) throw new Error("O projeto precisa ser uma pasta.")
+  if (state.proc) stop()
+  projectRoot = dir
+  return { projectRoot }
+}
+
 function readText(rawPath: string) {
   const file = ensureAllowed(rawPath)
   const st = statSync(file)
@@ -60,23 +169,75 @@ function readText(rawPath: string) {
 
 function writeText(rawPath: string, content: string) {
   const abs = resolve(rawPath)
-  const dir = realpathSync(dirname(abs))
-  const ok = FS_ROOTS.some((root) => dir === root || dir.startsWith(root + sep))
-  if (!ok) throw new Error("Acesso fora das pastas permitidas.")
+  const dir = ensureAllowed(dirname(abs))
   const file = join(dir, basename(abs))
-  if (existsSync(file) && !statSync(file).isFile()) throw new Error("O caminho não é um arquivo.")
+  let exists = false
+  try {
+    lstatSync(file)
+    exists = true
+  } catch {}
+  if (exists) {
+    // Segue links simbólicos e confirma que o alvo final continua dentro do projeto.
+    const real = ensureAllowed(file)
+    if (!statSync(real).isFile()) throw new Error("O caminho não é um arquivo.")
+    const size = Buffer.byteLength(content, "utf8")
+    if (size > 2_000_000) throw new Error(`Conteúdo muito grande (${size} bytes; limite 2 MB).`)
+    writeFileSync(real, content, "utf8")
+    return { path: real, name: basename(real), size, content }
+  }
   const size = Buffer.byteLength(content, "utf8")
   if (size > 2_000_000) throw new Error(`Conteúdo muito grande (${size} bytes; limite 2 MB).`)
   writeFileSync(file, content, "utf8")
   return { path: file, name: basename(file), size, content }
 }
 
-// ---- Git integrado (status, log, diff, checkpoint e rollback) ----
-function runGit(dir: string, args: string[]) {
+// ---- Git integrado (status, diff, checkpoints em refs próprias e restauração) ----
+// Checkpoints ficam em refs/workdev/checkpoints/* com um índice temporário:
+// nunca há commit, checkout, reset ou push na branch atual do usuário.
+const CHECKPOINT_PREFIX = "refs/workdev/checkpoints/"
+const SENSITIVE_EXCLUDES = [
+  ":(exclude).env",
+  ":(exclude).env.*",
+  ":(exclude,glob)**/.env",
+  ":(exclude,glob)**/.env.*",
+  ":(exclude,glob)**/*.pem",
+  ":(exclude,glob)**/*.key",
+  ":(exclude,glob)**/*.p12",
+  ":(exclude,glob)**/*.pfx",
+  ":(exclude,glob)**/id_rsa*",
+  ":(exclude,glob)**/id_ed25519*",
+  ":(exclude,glob)**/id_ecdsa*",
+  ":(exclude).npmrc",
+  ":(exclude,glob)**/.npmrc",
+  ":(exclude).pypirc",
+  ":(exclude,glob)**/.pypirc",
+  ":(exclude,glob)**/.home",
+  ":(exclude,glob)**/.home/**",
+  ":(exclude,glob)**/.dsh",
+  ":(exclude,glob)**/.dsh/**",
+]
+const GIT_IDENTITY = {
+  GIT_AUTHOR_NAME: "WorkDev",
+  GIT_AUTHOR_EMAIL: "workdev@local",
+  GIT_COMMITTER_NAME: "WorkDev",
+  GIT_COMMITTER_EMAIL: "workdev@local",
+}
+
+function isSensitivePath(path: string) {
+  const normalized = path.replace(/\\/g, "/")
+  const base = basename(normalized).toLowerCase()
+  if (base === ".env" || base.startsWith(".env.")) return true
+  if ([".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"].includes(extname(base))) return true
+  if (base.startsWith("id_rsa") || base.startsWith("id_ed25519") || base.startsWith("id_ecdsa")) return true
+  if ([".npmrc", ".pypirc"].includes(base)) return true
+  return normalized.split("/").some((segment) => DENIED_SEGMENTS.has(segment))
+}
+
+function runGit(dir: string, args: string[], extraEnv: Record<string, string> = {}) {
   const res = Bun.spawnSync(["git", "-C", dir, ...args], {
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", ...extraEnv },
   })
   return { ok: res.exitCode === 0, stdout: res.stdout.toString(), stderr: res.stderr.toString() }
 }
@@ -99,17 +260,31 @@ function ensureGitIgnores(dir: string) {
   } catch {}
 }
 
-function gitStatus(rawDir: string) {
-  const dir = ensureAllowed(rawDir)
+function ensureRepo(dir: string) {
+  if (isRepo(dir)) return
+  const init = runGit(dir, ["init", "-q"])
+  if (!init.ok) throw new Error(`git init falhou: ${init.stderr.trim()}`)
+  ensureGitIgnores(dir)
+}
+
+/** Operações Git só na raiz do projeto aberto. */
+function gitDir(rawDir?: string | null) {
+  const real = ensureAllowed(rawDir || projectRoot)
+  if (real !== projectRoot) throw new Error("Use a raiz do projeto aberto para operações Git.")
+  return real
+}
+
+function gitStatus(rawDir?: string | null) {
+  const dir = ensureAllowed(rawDir || projectRoot)
   if (!isRepo(dir)) return { repo: false, branch: null, files: [] as { path: string; code: string; status: string }[] }
-  const branch = runGit(dir, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.trim() || null
+  const branch = runGit(dir, ["symbolic-ref", "--short", "-q", "HEAD"]).stdout.trim() || null
   const out = runGit(dir, ["status", "--porcelain=v1"]).stdout
   const files = out
     .split("\n")
     .filter(Boolean)
     .map((line) => {
       const code = line.slice(0, 2)
-      const path = line.slice(3)
+      const path = line.slice(3).replace(/^"|"$/g, "")
       const status =
         code.trim() === "??"
           ? "untracked"
@@ -122,76 +297,189 @@ function gitStatus(rawDir: string) {
                 : "modified"
       return { path, code, status }
     })
+    .filter((f) => !isSensitivePath(f.path))
   return { repo: true, branch, files }
 }
 
-function gitLog(rawDir: string) {
-  const dir = ensureAllowed(rawDir)
-  if (!isRepo(dir)) return { repo: false, commits: [] as { hash: string; short: string; subject: string; date: string; author: string }[] }
-  const out = runGit(dir, ["log", "--pretty=format:%H%x1f%h%x1f%s%x1f%ci%x1f%an", "-n", "40"]).stdout
+function listCheckpoints(dir: string) {
+  if (!isRepo(dir)) return { repo: false, commits: [] as { id: string; hash: string; short: string; subject: string; date: string; author: string }[] }
+  const out = runGit(dir, [
+    "for-each-ref",
+    "--sort=-creatordate",
+    "--format=%(refname)%1f%(objectname)%1f%(subject)%1f%(creatordate:iso-strict)%1f%(authorname)",
+    CHECKPOINT_PREFIX,
+  ]).stdout
   const commits = out
     .split("\n")
     .filter(Boolean)
     .map((line) => {
-      const [hash, short, subject, date, author] = line.split("\x1f")
-      return { hash, short, subject, date, author }
+      const [refname, hash, subject, date, author] = line.split("\x1f")
+      const id = refname.startsWith(CHECKPOINT_PREFIX) ? refname.slice(CHECKPOINT_PREFIX.length) : refname
+      return { id, hash, short: hash.slice(0, 7), subject: subject || "checkpoint", date: date || "", author: author || "WorkDev" }
     })
   return { repo: true, commits }
 }
 
-function gitDiff(rawDir: string) {
-  const dir = ensureAllowed(rawDir)
+function gitLog(rawDir?: string | null) {
+  const dir = ensureAllowed(rawDir || projectRoot)
+  return listCheckpoints(dir)
+}
+
+function gitDiff(rawDir?: string | null) {
+  const dir = ensureAllowed(rawDir || projectRoot)
   if (!isRepo(dir)) return { repo: false, diff: "" }
   const hasHead = runGit(dir, ["rev-parse", "--verify", "HEAD"]).ok
   let diff = hasHead
-    ? runGit(dir, ["diff", "HEAD", "--no-color"]).stdout
-    : runGit(dir, ["diff", "--cached", "--no-color"]).stdout
+    ? runGit(dir, ["diff", "HEAD", "--no-color", "--", ".", ...SENSITIVE_EXCLUDES]).stdout
+    : ""
   const untracked = runGit(dir, ["ls-files", "--others", "--exclude-standard"]).stdout.split("\n").filter(Boolean)
   for (const f of untracked.slice(0, 8)) {
+    if (isSensitivePath(f)) continue
     try {
       const st = statSync(join(dir, f))
       if (!st.isFile() || st.size > 60_000) continue
-      const out = runGit(dir, ["diff", "--no-index", "--no-color", "/dev/null", f]).stdout
+      const out = runGit(dir, ["diff", "--no-index", "--no-color", "/dev/null", f], {
+        GIT_OPTIONAL_LOCKS: "0",
+      }).stdout
       if (out) diff += out
     } catch {}
   }
   return { repo: true, diff: diff.slice(0, 80_000) }
 }
 
-function gitCheckpoint(rawDir: string, message: string) {
-  const dir = ensureAllowed(rawDir)
-  if (!isRepo(dir)) {
-    const init = runGit(dir, ["init", "-q"])
-    if (!init.ok) throw new Error(`git init falhou: ${init.stderr.trim()}`)
+function withTempIndex<T>(fn: (env: Record<string, string>) => T): T {
+  const tmp = mkdtempSync(join(process.env.TMPDIR || "/tmp", "workdev-idx-"))
+  try {
+    return fn({ GIT_INDEX_FILE: join(tmp, "index") })
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
   }
-  ensureGitIgnores(dir)
-  runGit(dir, ["add", "-A"])
-  if (!runGit(dir, ["status", "--porcelain=v1"]).stdout.trim()) {
-    return { ok: true, hash: null, message: "Nada para salvar." }
-  }
-  const res = runGit(dir, [
-    "-c",
-    "user.name=WorkDev",
-    "-c",
-    "user.email=workdev@local",
-    "commit",
-    "-q",
-    "-m",
-    message || "checkpoint",
-  ])
-  if (!res.ok) throw new Error(`git commit falhou: ${res.stderr.trim() || res.stdout.trim()}`)
-  const hash = runGit(dir, ["rev-parse", "HEAD"]).stdout.trim()
-  return { ok: true, hash, message: "Checkpoint salvo." }
 }
 
-function gitRollback(rawDir: string, hash: string) {
-  const dir = ensureAllowed(rawDir)
-  if (!isRepo(dir)) throw new Error("O projeto ainda não é um repositório Git.")
+/** Árvore Git do estado atual da pasta (inclui não commitados; exclui ignorados, .env e chaves). */
+function snapshotTree(dir: string): string {
+  return withTempIndex((env) => {
+    const add = runGit(dir, ["add", "-A", "--", ".", ...SENSITIVE_EXCLUDES], env)
+    if (!add.ok) throw new Error(`git add falhou: ${add.stderr.trim()}`)
+    const tree = runGit(dir, ["write-tree"], env)
+    if (!tree.ok) throw new Error(`git write-tree falhou: ${tree.stderr.trim()}`)
+    return tree.stdout.trim()
+  })
+}
+
+function createCheckpoint(dir: string, message: string) {
+  ensureRepo(dir)
+  const tree = snapshotTree(dir)
+  const head = runGit(dir, ["rev-parse", "--verify", "HEAD"])
+  const args = ["commit-tree", tree, "-m", message || "checkpoint"]
+  if (head.ok) args.push("-p", head.stdout.trim())
+  const commit = runGit(dir, args, GIT_IDENTITY)
+  if (!commit.ok) throw new Error(`git commit-tree falhou: ${commit.stderr.trim()}`)
+  const hash = commit.stdout.trim()
+  const id = `ck-${Date.now()}-${hash.slice(0, 7)}`
+  const upd = runGit(dir, ["update-ref", `${CHECKPOINT_PREFIX}${id}`, hash])
+  if (!upd.ok) throw new Error(`git update-ref falhou: ${upd.stderr.trim()}`)
+  return { ok: true, id, hash, message: "Checkpoint salvo." }
+}
+
+function gitCheckpoint(rawDir: string | null | undefined, message: string) {
+  const dir = gitDir(rawDir)
+  return createCheckpoint(dir, message || "checkpoint")
+}
+
+function resolveCheckpoint(dir: string, hash: string) {
   if (!/^[0-9a-f]{4,40}$/i.test(hash)) throw new Error("Hash inválido.")
-  if (!runGit(dir, ["rev-parse", "--verify", `${hash}^{commit}`]).ok) throw new Error("Checkpoint não encontrado.")
-  const res = runGit(dir, ["reset", "--hard", hash])
-  if (!res.ok) throw new Error(`Rollback falhou: ${res.stderr.trim()}`)
-  return { ok: true, branch: runGit(dir, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.trim(), files: gitStatus(dir).files }
+  const list = listCheckpoints(dir)
+  const found = list.commits.find((c) => c.hash.toLowerCase().startsWith(hash.toLowerCase()))
+  if (!found) throw new Error("Checkpoint não encontrado.")
+  return found
+}
+
+type RestoreFile = { path: string; status: "M" | "A" | "D"; action: string }
+function restorePlan(dir: string, hash: string) {
+  ensureRepo(dir)
+  const target = resolveCheckpoint(dir, hash)
+  const targetTree = runGit(dir, ["rev-parse", `${target.hash}^{tree}`]).stdout.trim()
+  const currentTree = snapshotTree(dir)
+  const files: RestoreFile[] = []
+  if (targetTree !== currentTree) {
+    const out = runGit(dir, ["diff", "--name-status", "-z", targetTree, currentTree]).stdout
+    const parts = out.split("\0").filter(Boolean)
+    for (let i = 0; i < parts.length; ) {
+      const raw = parts[i]
+      const status = raw[0] as "M" | "A" | "D"
+      if (raw.startsWith("R") || raw.startsWith("C")) {
+        const from = parts[i + 1]
+        const to = parts[i + 2]
+        i += 3
+        if (status === "R" || status === "C") {
+          if (!isSensitivePath(from)) files.push({ path: from, status: "D", action: "apagado (será recriado)" })
+          if (!isSensitivePath(to)) files.push({ path: to, status: "A", action: "novo (será removido)" })
+        }
+        continue
+      }
+      const path = parts[i + 1]
+      i += 2
+      if (!path || isSensitivePath(path)) continue
+      files.push({
+        path,
+        status,
+        action:
+          status === "M"
+            ? "modificado (será sobrescrito)"
+            : status === "A"
+              ? "novo (será removido)"
+              : "apagado (será recriado)",
+      })
+    }
+  }
+  return { target, targetTree, currentTree, files }
+}
+
+function gitRollbackPreview(rawDir: string | null | undefined, hash: string) {
+  const dir = gitDir(rawDir)
+  const plan = restorePlan(dir, hash)
+  return {
+    ok: true,
+    hash: plan.target.hash,
+    short: plan.target.short,
+    subject: plan.target.subject,
+    files: plan.files,
+  }
+}
+
+function gitRollback(rawDir: string | null | undefined, hash: string, confirm: boolean) {
+  const dir = gitDir(rawDir)
+  const plan = restorePlan(dir, hash)
+  if (!confirm) {
+    return { ok: false, needsConfirm: true, hash: plan.target.hash, short: plan.target.short, subject: plan.target.subject, files: plan.files }
+  }
+  // 1) Salva o estado atual (com não commitados) antes de tocar em qualquer arquivo.
+  const backup = createCheckpoint(dir, `backup antes de restaurar ${plan.target.short}`)
+  // 2) Materializa a árvore do checkpoint via índice temporário (não mexe em HEAD/branch).
+  withTempIndex((env) => {
+    const read = runGit(dir, ["read-tree", plan.targetTree], env)
+    if (!read.ok) throw new Error(`git read-tree falhou: ${read.stderr.trim()}`)
+    const out = runGit(dir, ["checkout-index", "-a", "-f"], env)
+    if (!out.ok) throw new Error(`git checkout-index falhou: ${out.stderr.trim()}`)
+  })
+  // 3) Remove arquivos que não existiam no checkpoint (nunca toca em ignorados/.env/chaves).
+  for (const f of plan.files) {
+    if (f.status !== "A" || isSensitivePath(f.path)) continue
+    try {
+      const p = ensureAllowed(join(dir, f.path))
+      if (statSync(p).isFile()) unlinkSync(p)
+    } catch {}
+  }
+  return {
+    ok: true,
+    hash: plan.target.hash,
+    short: plan.target.short,
+    backup: { id: backup.id, hash: backup.hash, short: backup.hash.slice(0, 7) },
+    lost: plan.files,
+    branch: gitStatus(dir).branch,
+    files: gitStatus(dir).files,
+  }
 }
 
 type State = {
@@ -229,17 +517,11 @@ function snapshot() {
   }
 }
 
-function cors(extra: Record<string, string> = {}) {
-  return {
-    "access-control-allow-origin": "*",
-    "access-control-allow-methods": "GET,POST,OPTIONS",
-    "access-control-allow-headers": "content-type",
-    ...extra,
-  }
-}
-
 function json(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), { status, headers: cors({ "content-type": "application/json" }) })
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", "cache-control": "no-store" },
+  })
 }
 
 function stop() {
@@ -263,9 +545,34 @@ function stop() {
   }
 }
 
+function safeToken(value: string) {
+  const a = Buffer.from(value)
+  const b = Buffer.from(TOKEN)
+  return a.length === b.length && timingSafeEqual(a, b)
+}
+
+/** Valida Host, Origin e token. Retorna uma Response de erro ou null quando liberado. */
+function guard(req: Request, url: URL): Response | null {
+  const host = (req.headers.get("host") || "").toLowerCase()
+  if (host !== ALLOWED_HOST) return json({ error: "Host não permitido." }, 403)
+  const origin = req.headers.get("origin")
+  const allowedOrigin = !!origin && APP_ORIGINS.has(origin)
+  if (origin && !allowedOrigin) return json({ error: "Origin não permitida." }, 403)
+  // A página do preview é servida a navegações do iframe (sem token, somente leitura).
+  if (url.pathname === "/inspect" && req.method === "GET") return null
+  const method = req.method.toUpperCase()
+  if (method !== "GET" && method !== "HEAD" && !allowedOrigin) {
+    return json({ error: "Origin obrigatória e permitida para esta operação." }, 403)
+  }
+  if (!safeToken(req.headers.get("x-workdev-token") || "")) {
+    return json({ error: "Token ausente ou inválido." }, 401)
+  }
+  return null
+}
+
 async function start(rawDir: string) {
   if (state.proc) throw new Error("Já existe um preview rodando — pare antes de iniciar outro.")
-  const dir = resolve(rawDir)
+  const dir = ensureAllowed(rawDir)
   const pkgPath = resolve(dir, "package.json")
   if (!existsSync(pkgPath)) throw new Error(`package.json não encontrado em ${dir}`)
   const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { scripts?: Record<string, string> }
@@ -283,9 +590,18 @@ async function start(rawDir: string) {
   state.command = `${bun} ${args.join(" ")}  (script "${script}")`
   state.startedAt = Date.now()
 
+  // O processo do preview não recebe tokens/senhas/chaves do harness.
+  const childEnv: Record<string, string> = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined || /TOKEN|SECRET|PASSWORD|API_KEY|DSH_/i.test(key)) continue
+    childEnv[key] = value
+  }
+  childEnv.FORCE_COLOR = "0"
+  childEnv.NO_COLOR = "1"
+
   const proc = spawn(bun, args, {
     cwd: dir,
-    env: { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1" },
+    env: childEnv,
     stdio: ["ignore", "pipe", "pipe"],
     detached: true,
   })
@@ -328,11 +644,32 @@ const server = Bun.serve({
   port: PORT,
   async fetch(req) {
     const url = new URL(req.url)
-    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors() })
+    if (url.pathname === "/health" || url.pathname === "/status" || url.pathname === "/logs" || url.pathname === "/inspect" || url.pathname === "/inspect/") {
+      // segue abaixo
+    }
+    const blocked = guard(req, url)
+    if (blocked) return blocked
+    if (req.method === "OPTIONS") return new Response(null, { status: 204 })
     if (url.pathname === "/health") return json({ ok: true })
-    if (url.pathname === "/status") return json(snapshot())
+    if (url.pathname === "/status") return json({ ...snapshot(), projectRoot })
     if (url.pathname === "/logs") return json({ logs: state.logs.slice(-8000) })
-    if (url.pathname === "/inspect" && req.method === "GET") {
+    if (url.pathname === "/project" && req.method === "POST") {
+      try {
+        const body = (await req.json().catch(() => ({}))) as { dir?: string }
+        if (!body.dir) return json({ error: "Informe { dir }." }, 400)
+        return json({ ok: true, ...setProject(body.dir) })
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/projects/list") {
+      try {
+        return json(listProjects(url.searchParams.get("path") || ""))
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/inspect" || url.pathname === "/inspect/") {
       if (!state.url) {
         return new Response("Nenhum preview rodando.", {
           status: 404,
@@ -347,13 +684,19 @@ const server = Bun.serve({
         }
         const html = await upstream.text()
         const base = `<base href="${target.origin}/">`
-        const script = `<script>${INSPECTOR_SCRIPT}</script>`
+        const config = `<script>window.__WORKDEV_APP_ORIGINS__=${JSON.stringify([...APP_ORIGINS])};</script>`
+        const script = `${config}<script>${INSPECTOR_SCRIPT}</script>`
         const head = /<head[^>]*>/i.exec(html)
         const out = head
           ? html.slice(0, head.index + head[0].length) + base + script + html.slice(head.index + head[0].length)
           : base + script + html
         return new Response(out, {
-          headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+            "content-security-policy": `frame-ancestors ${[...APP_ORIGINS].join(" ")}`,
+            "referrer-policy": "no-referrer",
+          },
         })
       } catch (e) {
         return new Response(`Falha ao carregar o preview: ${e instanceof Error ? e.message : String(e)}`, {
@@ -363,7 +706,7 @@ const server = Bun.serve({
     }
     if (url.pathname === "/fs/list") {
       try {
-        return json(listDir(url.searchParams.get("path") || process.cwd()))
+        return json(listDir(url.searchParams.get("path") || ""))
       } catch (e) {
         return json({ error: e instanceof Error ? e.message : String(e) }, 400)
       }
@@ -388,23 +731,37 @@ const server = Bun.serve({
         return json({ error: e instanceof Error ? e.message : String(e) }, 400)
       }
     }
+    if (url.pathname === "/agent-model") {
+      try {
+        const agent = url.searchParams.get("agent") || "revisor"
+        if (req.method === "GET") return json(readAgentModel(agent))
+        if (req.method === "POST") {
+          const body = (await req.json().catch(() => ({}))) as { agent?: string; model?: string }
+          if (!body.model) return json({ error: "Informe { agent, model }." }, 400)
+          return json(writeAgentModel(body.agent || "revisor", body.model))
+        }
+        return json({ error: "Método não permitido." }, 405)
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
     if (url.pathname === "/git/status") {
       try {
-        return json(gitStatus(url.searchParams.get("dir") || process.cwd()))
+        return json(gitStatus(url.searchParams.get("dir")))
       } catch (e) {
         return json({ error: e instanceof Error ? e.message : String(e) }, 400)
       }
     }
     if (url.pathname === "/git/log") {
       try {
-        return json(gitLog(url.searchParams.get("dir") || process.cwd()))
+        return json(gitLog(url.searchParams.get("dir")))
       } catch (e) {
         return json({ error: e instanceof Error ? e.message : String(e) }, 400)
       }
     }
     if (url.pathname === "/git/diff") {
       try {
-        return json(gitDiff(url.searchParams.get("dir") || process.cwd()))
+        return json(gitDiff(url.searchParams.get("dir")))
       } catch (e) {
         return json({ error: e instanceof Error ? e.message : String(e) }, 400)
       }
@@ -412,17 +769,26 @@ const server = Bun.serve({
     if (url.pathname === "/git/checkpoint" && req.method === "POST") {
       try {
         const body = (await req.json().catch(() => ({}))) as { dir?: string; message?: string }
-        if (!body.dir) return json({ error: "Informe { dir, message }." }, 400)
         return json(gitCheckpoint(body.dir, body.message || ""))
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/git/rollback-preview" && req.method === "POST") {
+      try {
+        const body = (await req.json().catch(() => ({}))) as { dir?: string; hash?: string }
+        if (!body.hash) return json({ error: "Informe { dir, hash }." }, 400)
+        return json(gitRollbackPreview(body.dir, body.hash))
       } catch (e) {
         return json({ error: e instanceof Error ? e.message : String(e) }, 400)
       }
     }
     if (url.pathname === "/git/rollback" && req.method === "POST") {
       try {
-        const body = (await req.json().catch(() => ({}))) as { dir?: string; hash?: string }
-        if (!body.dir || !body.hash) return json({ error: "Informe { dir, hash }." }, 400)
-        return json(gitRollback(body.dir, body.hash))
+        const body = (await req.json().catch(() => ({}))) as { dir?: string; hash?: string; confirm?: boolean }
+        if (!body.hash) return json({ error: "Informe { dir, hash, confirm }." }, 400)
+        const result = gitRollback(body.dir, body.hash, body.confirm === true)
+        return json(result, result.needsConfirm ? 409 : 200)
       } catch (e) {
         return json({ error: e instanceof Error ? e.message : String(e) }, 400)
       }

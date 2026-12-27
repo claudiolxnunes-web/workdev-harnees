@@ -121,7 +121,8 @@
   function post(msg) {
     msg.source = "workdev-preview"
     try {
-      window.parent.postMessage(msg, "*")
+      var origins = window.__WORKDEV_APP_ORIGINS__ || []
+      for (var i = 0; i < origins.length; i++) window.parent.postMessage(msg, origins[i])
     } catch (e) {}
   }
 
@@ -146,6 +147,8 @@
     function (e) {
       var d = e.data
       if (!d || d.source !== "workdev-harness") return
+      var origins = window.__WORKDEV_APP_ORIGINS__ || []
+      if (e.source !== window.parent || origins.indexOf(e.origin) === -1) return
       if (d.type === "inspect") setActive(d.active)
       if (d.type === "ping") post({ type: "ready" })
     },
