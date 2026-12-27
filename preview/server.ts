@@ -603,17 +603,16 @@ async function start(rawDir: string) {
   state.startedAt = Date.now()
 
   // O processo do preview não recebe tokens/senhas/chaves do harness.
-  const childEnv: Record<string, string> = {}
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value === undefined || /TOKEN|SECRET|PASSWORD|API_KEY|DSH_/i.test(key)) continue
-    childEnv[key] = value
+  // O dev server roda dentro do sandbox (Landlock): escrita só no projeto aberto,
+  // sistema em leitura, sem $HOME real/.home e com ambiente limpo pelo launcher.
+  const launcher =
+    process.env.WORKDEV_SANDBOX_BIN ?? resolve(import.meta.dir, "../.home/bin/landlock-run")
+  if (!existsSync(launcher)) {
+    throw new Error("Isolamento indisponível: .home/bin/landlock-run não encontrado. Rode ./start.sh.")
   }
-  childEnv.FORCE_COLOR = "0"
-  childEnv.NO_COLOR = "1"
-
-  const proc = spawn(bun, args, {
+  const proc = spawn(launcher, ["--root", projectRoot, "--", bun, ...args], {
     cwd: dir,
-    env: childEnv,
+    env: { PATH: "/usr/local/bin:/usr/bin:/bin", WORKDEV_SANDBOX_ROOT: projectRoot },
     stdio: ["ignore", "pipe", "pipe"],
     detached: true,
   })

@@ -11,11 +11,13 @@
 import { Plugin } from "@opencode/plugin"
 import { spawnSync } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 
 const MAX_DIFF = 14000
 const MAX_LOG = 8000
 const MAX_UNTRACKED = 60
+const MAX_UNTRACKED_FILE = 4000
 const SENSITIVE = /(^|\/)(\.env(\..*)?|.*\.pem|.*\.key|id_rsa|id_ed25519|credentials?|secrets?)(\/|$)/i
 
 type Run = { code: number | null; out: string; error?: string }
@@ -27,6 +29,32 @@ function run(cmd: string, args: string[], cwd: string, timeout = 120000): Run {
     timeout,
     maxBuffer: 16 * 1024 * 1024,
     env: { ...process.env, CI: "1", NO_COLOR: "1", FORCE_COLOR: "0" },
+  })
+  const out = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim()
+  return { code: r.status ?? (r.error ? 127 : null), out, error: r.error?.message }
+}
+
+/** Launcher de isolamento (Landlock). Sem ele o build não roda sem sandbox. */
+function launcherPath(): string | undefined {
+  const fromEnv = process.env.WORKDEV_SANDBOX_BIN
+  if (fromEnv && existsSync(fromEnv)) return fromEnv
+  const here = dirname(fileURLToPath(import.meta.url))
+  const local = resolve(here, "../../../..", ".home/bin/landlock-run")
+  return existsSync(local) ? local : undefined
+}
+
+/** Executa o build dentro do sandbox: escrita só no projeto aberto, ambiente limpo. */
+function runSandboxed(root: string, cwd: string, cmd: string, args: string[], timeout: number): Run {
+  const launcher = launcherPath()
+  if (!launcher) {
+    return { code: null, out: "", error: "isolamento indisponível: .home/bin/landlock-run não encontrado (rode ./start.sh)" }
+  }
+  const r = spawnSync(launcher, ["--root", root, "--", cmd, ...args], {
+    cwd,
+    encoding: "utf8",
+    timeout,
+    maxBuffer: 16 * 1024 * 1024,
+    env: { PATH: "/usr/local/bin:/usr/bin:/bin", WORKDEV_SANDBOX_ROOT: root },
   })
   const out = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim()
   return { code: r.status ?? (r.error ? 127 : null), out, error: r.error?.message }
@@ -73,6 +101,29 @@ function gitEvidence(dir: string): string {
         fresh.length > MAX_UNTRACKED ? ` ... (+${fresh.length - MAX_UNTRACKED})` : ""
       }`,
     )
+    // Conteúdo dos arquivos novos: o revisor precisa ver o que foi criado, não só o nome.
+    const contents: string[] = []
+    for (const file of fresh.slice(0, MAX_UNTRACKED)) {
+      if (isSensitive(file)) continue
+      try {
+        const abs = join(dir, file)
+        const buf = readFileSync(abs)
+        if (buf.length > 300_000) {
+          contents.push(`### ${file}\n(arquivo com ${buf.length} bytes; conteúdo omitido)`)
+          continue
+        }
+        let binary = false
+        for (let i = 0; i < Math.min(buf.length, 8192); i++) if (buf[i] === 0) binary = true
+        if (binary) {
+          contents.push(`### ${file}\n(arquivo binário; conteúdo omitido)`)
+          continue
+        }
+        contents.push(`### ${file}\n\`\`\`\n${clip(buf.toString("utf8"), MAX_UNTRACKED_FILE)}\n\`\`\``)
+      } catch (error) {
+        contents.push(`### ${file}\n(não foi possível ler: ${String(error)})`)
+      }
+    }
+    if (contents.length > 0) parts.push(`Conteúdo dos arquivos novos:\n\n${contents.join("\n\n")}`)
   } else {
     parts.push("Nenhum arquivo novo (untracked).")
   }
@@ -90,7 +141,7 @@ function packageDir(dir: string): string | undefined {
 function buildEvidence(dir: string): string {
   const packageRoot = packageDir(dir)
   if (!packageRoot) {
-    return "## Build executado pelo Harness\n\nNenhum package.json encontrado no diretório aberto nem em demo-site/; nenhum build foi executado pelo Harness."
+    return "## Build executado pelo Harness\n\n- Resultado: NÃO VERIFICADO — nenhum package.json encontrado no diretório aberto nem em demo-site/; nenhum build foi executado pelo Harness."
   }
   let scripts: Record<string, string> = {}
   try {
@@ -99,16 +150,21 @@ function buildEvidence(dir: string): string {
     // package.json inválido
   }
   if (!scripts.build) {
-    return `## Build executado pelo Harness\n\nO package.json de ${packageRoot} não tem script \`build\`; nenhum build foi executado pelo Harness.`
+    return `## Build executado pelo Harness\n\n- Resultado: NÃO VERIFICADO — o package.json de ${packageRoot} não tem script \`build\`; nenhum build foi executado pelo Harness.`
   }
   const pm = packageManager(packageRoot)
   const cmd = [pm.cmd, ...pm.args, "build"]
   const started = Date.now()
-  const r = run(pm.cmd, [...pm.args, "build"], packageRoot, 180000)
+  const r = runSandboxed(dir, packageRoot, pm.cmd, [...pm.args, "build"], 180000)
   const ms = Date.now() - started
-  const status = r.code === 0 ? "SUCESSO" : `FALHA (exit ${r.code ?? "sem código"})`
+  const status =
+    r.code === 0
+      ? "SUCESSO"
+      : r.error && r.error.startsWith("isolamento indisponível")
+        ? `NÃO VERIFICADO — ${r.error}`
+        : `FALHA (exit ${r.code ?? "sem código"})`
   const log = clip(r.out || "(sem saída)", MAX_LOG)
-  return `## Build executado pelo Harness (${cmd.join(" ")} em ${packageRoot})\n\n- Resultado: ${status}\n- Código de saída: ${r.code ?? "n/d"}\n- Duração: ${ms}ms\n${
+  return `## Build executado pelo Harness em sandbox isolado (${cmd.join(" ")} em ${packageRoot})\n\n- Resultado: ${status}\n- Código de saída: ${r.code ?? "n/d"}\n- Duração: ${ms}ms\n${
     r.error ? `- Erro do processo: ${r.error}\n` : ""
   }\nLog (stdout + stderr):\n\n\`\`\`\n${log}\n\`\`\``
 }

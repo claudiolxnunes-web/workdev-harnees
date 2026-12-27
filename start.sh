@@ -7,6 +7,25 @@ H="$(cd "$(dirname "$0")" && pwd)"
 cd "$H"
 
 export PATH="$H/.bun/bin:$PATH"
+
+# 0) Launcher de isolamento (Landlock, sem root): compila se preciso.
+SANDBOX_SRC="$H/sandbox/landlock-run.c"
+SANDBOX_BIN="$H/.home/bin/landlock-run"
+mkdir -p "$H/.home/bin"
+if [ ! -x "$SANDBOX_BIN" ] || [ "$SANDBOX_SRC" -nt "$SANDBOX_BIN" ]; then
+  if command -v gcc >/dev/null 2>&1; then
+    echo "compilando landlock-run…"
+    gcc -O2 -Wall -Wextra -o "$SANDBOX_BIN" "$SANDBOX_SRC" || {
+      echo "ERRO: falha ao compilar $SANDBOX_SRC (isolamento é obrigatório)." >&2
+      exit 1
+    }
+  elif [ ! -x "$SANDBOX_BIN" ]; then
+    echo "ERRO: gcc ausente e $SANDBOX_BIN não existe; o isolamento é obrigatório." >&2
+    exit 1
+  fi
+fi
+export WORKDEV_SANDBOX_BIN="$SANDBOX_BIN"
+
 export XDG_DATA_HOME="$H/.home/share"
 export XDG_CONFIG_HOME="$H/.home/config"
 export XDG_CACHE_HOME="$H/.home/cache"
