@@ -15,6 +15,7 @@ import {
   type FsListing,
   type GitCommit,
   type GitStatus,
+  type IntegrationInfo,
   type McpServer,
   type ModelInfo,
   type ModelRef,
@@ -386,6 +387,249 @@ function CapabilitiesPane({
   )
 }
 
+const POPULAR_PROVIDERS = [
+  "deepseek",
+  "openai",
+  "anthropic",
+  "google",
+  "openrouter",
+  "groq",
+  "mistral",
+  "xai",
+  "togetherai",
+  "fireworks-ai",
+  "cerebras",
+  "cohere",
+  "perplexity",
+  "azure",
+  "amazon-bedrock",
+  "google-vertex",
+  "deepinfra",
+  "siliconflow",
+  "alibaba",
+  "moonshotai",
+  "zai",
+  "minimax",
+  "nvidia",
+  "huggingface",
+  "lmstudio",
+  "opencode",
+]
+
+function ProviderRow({
+  provider,
+  modelCount,
+  onRefresh,
+}: {
+  provider: IntegrationInfo
+  modelCount: number
+  onRefresh: () => void
+}) {
+  const [open, setOpen] = useState(false)
+  const [key, setKey] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState("")
+  const [done, setDone] = useState("")
+  const cred = provider.connections.find((c) => c.type === "credential" && c.method === "key")
+  const env = provider.connections.find((c) => c.type === "env")
+  const connected = provider.connections.length > 0
+  const canKey = provider.methods.some((m) => m.type === "key")
+
+  async function connect(e: React.FormEvent) {
+    e.preventDefault()
+    const value = key.trim()
+    if (!value) return
+    setBusy(true)
+    setErr("")
+    setDone("")
+    try {
+      await api.connectIntegrationKey(provider.id, value)
+      setKey("")
+      setOpen(false)
+      setDone("Chave salva ✓")
+      onRefresh()
+    } catch (e) {
+      setErr(String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function disconnect() {
+    if (!cred?.id) return
+    setBusy(true)
+    setErr("")
+    setDone("")
+    try {
+      await api.disconnectCredential(cred.id)
+      setDone("Desconectado ✓")
+      onRefresh()
+    } catch (e) {
+      setErr(String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="provider-item">
+      <div className="provider-line">
+        <span className="caps-name">{provider.name}</span>
+        <span className="provider-id">{provider.id}</span>
+        {connected && (
+          <span className="caps-badge ok">
+            {cred ? "conectado" : `via ambiente${env ? ` (${env.name})` : ""}`}
+          </span>
+        )}
+        {modelCount > 0 && <span className="provider-count">{modelCount} modelo(s)</span>}
+        <span className="provider-spacer" />
+        {cred && (
+          <button className="btn small" disabled={busy} onClick={disconnect}>
+            {busy ? "…" : "Desconectar"}
+          </button>
+        )}
+        {canKey && (
+          <button
+            className="btn small"
+            onClick={() => {
+              setOpen((v) => !v)
+              setErr("")
+              setDone("")
+            }}
+          >
+            {open ? "Fechar" : cred ? "Trocar chave" : "Colocar chave"}
+          </button>
+        )}
+      </div>
+      {env && !cred && (
+        <div className="provider-sub">
+          Chave vinda da variável de ambiente {env.name} (definida no start.sh).
+        </div>
+      )}
+      {open && canKey && (
+        <form className="provider-key-form" onSubmit={connect} autoComplete="off">
+          <input
+            type="password"
+            className="provider-key-input"
+            placeholder={`Chave de API — ${provider.name}`}
+            value={key}
+            onChange={(e) => setKey(e.target.value)}
+            autoComplete="new-password"
+            spellCheck={false}
+            aria-label={`Chave de API de ${provider.name}`}
+          />
+          <button className="btn primary small" type="submit" disabled={!key.trim() || busy}>
+            {busy ? "Salvando…" : "Salvar chave"}
+          </button>
+        </form>
+      )}
+      {done && <div className="provider-ok">{done}</div>}
+      {err && <div className="preview-error">{err}</div>}
+    </div>
+  )
+}
+
+function ProvidersPane({
+  integrations,
+  models,
+  loading,
+  onRefresh,
+}: {
+  integrations: IntegrationInfo[]
+  models: ModelInfo[]
+  loading: boolean
+  onRefresh: () => void
+}) {
+  const [search, setSearch] = useState("")
+  const [showAll, setShowAll] = useState(false)
+  const modelCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const m of models) counts.set(m.providerID, (counts.get(m.providerID) ?? 0) + 1)
+    return counts
+  }, [models])
+  const byId = useMemo(() => new Map(integrations.map((p) => [p.id, p])), [integrations])
+  const connected = useMemo(() => integrations.filter((p) => p.connections.length > 0), [integrations])
+  const query = search.trim().toLowerCase()
+  const keyable = useMemo(
+    () => integrations.filter((p) => p.methods.some((m) => m.type === "key")),
+    [integrations],
+  )
+  const candidates = useMemo(() => {
+    const open = keyable.filter((p) => p.connections.length === 0)
+    if (query) {
+      return open
+        .filter((p) => p.id.toLowerCase().includes(query) || p.name.toLowerCase().includes(query))
+        .sort((a, b) => a.name.localeCompare(b.name))
+    }
+    const popular = POPULAR_PROVIDERS.map((id) => byId.get(id)).filter(
+      (p): p is IntegrationInfo => !!p && p.connections.length === 0,
+    )
+    if (!showAll) return popular
+    const rest = open
+      .filter((p) => !POPULAR_PROVIDERS.includes(p.id))
+      .sort((a, b) => a.name.localeCompare(b.name))
+    return [...popular, ...rest]
+  }, [keyable, byId, query, showAll])
+
+  return (
+    <div className="caps-pane">
+      {loading && <div className="hint">Carregando provedores…</div>}
+      <div className="caps-section">
+        <h3>Modelos liberados agora</h3>
+        <div className="caps-chips">
+          {[...modelCounts.entries()].map(([p, n]) => (
+            <span key={p} className="caps-chip">
+              {p} ({n})
+            </span>
+          ))}
+        </div>
+        <p className="caps-hint">
+          Ao salvar a chave de um provedor, os modelos dele entram nesta lista na hora e ficam disponíveis no
+          seletor de modelo e para os agentes.
+        </p>
+      </div>
+      <div className="caps-section">
+        <h3>Provedores conectados</h3>
+        {connected.length > 0 ? (
+          <div className="caps-list">
+            {connected.map((p) => (
+              <ProviderRow key={p.id} provider={p} modelCount={modelCounts.get(p.id) ?? 0} onRefresh={onRefresh} />
+            ))}
+          </div>
+        ) : (
+          <p className="caps-hint">Nenhum provedor conectado ainda — coloque uma chave abaixo.</p>
+        )}
+      </div>
+      <div className="caps-section">
+        <h3>Colocar chave de API</h3>
+        <input
+          className="provider-search"
+          placeholder="Buscar provedor (openai, anthropic, google, openrouter…)"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+        <p className="caps-hint">
+          A chave fica guardada no banco de credenciais do próprio motor (harness/.home/share), com permissão do
+          seu usuário, e não é exibida de volta nem mostrada no chat.
+        </p>
+        <div className="caps-list">
+          {candidates.map((p) => (
+            <ProviderRow key={p.id} provider={p} modelCount={modelCounts.get(p.id) ?? 0} onRefresh={onRefresh} />
+          ))}
+        </div>
+        {!query && (
+          <button className="btn small provider-more" onClick={() => setShowAll((v) => !v)}>
+            {showAll ? "Mostrar só os populares" : `Mostrar todos (${keyable.length})`}
+          </button>
+        )}
+        {query && candidates.length === 0 && (
+          <p className="caps-hint">Nenhum provedor com entrada por chave encontrado com esse nome.</p>
+        )}
+      </div>
+    </div>
+  )
+}
+
 type Verdict = "APROVADO" | "REPROVADO"
 
 function outcomeOf(s: SessionInfo, running: boolean, verdict?: Verdict) {
@@ -586,7 +830,9 @@ export default function App() {
   const [reloadKey, setReloadKey] = useState(0)
   const [showLogs, setShowLogs] = useState(false)
   const [active, setActive] = useState<Record<string, { type: string }>>({})
-  const [rightTab, setRightTab] = useState<"preview" | "tasks" | "code" | "caps" | "git" | "memory">("preview")
+  const [rightTab, setRightTab] = useState<
+    "preview" | "tasks" | "code" | "caps" | "providers" | "git" | "memory"
+  >("preview")
 
   const [projectDir, setProjectDir] = useState<string>(() => localStorage.getItem(PROJECT_STORAGE) || WORKSPACE)
   const [tree, setTree] = useState<Record<string, FsEntry[]>>({})
@@ -608,6 +854,8 @@ export default function App() {
   const [inspectOn, setInspectOn] = useState(false)
   const [selectedEl, setSelectedEl] = useState<SelectedElement | null>(null)
   const [caps, setCaps] = useState<Capabilities | null>(null)
+  const [integrations, setIntegrations] = useState<IntegrationInfo[]>([])
+  const [providersLoading, setProvidersLoading] = useState(false)
   const [capsLoading, setCapsLoading] = useState(false)
   const [taskView, setTaskView] = useState<"tree" | "graph">("tree")
   const [gitState, setGitState] = useState<{ status: GitStatus; log: GitCommit[]; diff: string } | null>(null)
@@ -670,6 +918,18 @@ export default function App() {
       setError(String(e))
     } finally {
       setCapsLoading(false)
+    }
+  }, [])
+  const loadProviders = useCallback(async () => {
+    setProvidersLoading(true)
+    try {
+      const [list, nextModels] = await Promise.all([api.integrations(), api.models()])
+      setIntegrations(list)
+      setModels(nextModels)
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setProvidersLoading(false)
     }
   }, [])
 
@@ -1742,6 +2002,15 @@ export default function App() {
               Capacidades
             </button>
             <button
+              className={`tab ${rightTab === "providers" ? "active" : ""}`}
+              onClick={() => {
+                setRightTab("providers")
+                loadProviders()
+              }}
+            >
+              Provedores
+            </button>
+            <button
               className={`tab ${rightTab === "git" ? "active" : ""}`}
               onClick={() => {
                 setRightTab("git")
@@ -1807,6 +2076,12 @@ export default function App() {
             <div className="preview-actions">
               <button className="btn small" onClick={() => loadCaps()} disabled={capsLoading}>
                 {capsLoading ? "Carregando…" : "Atualizar"}
+              </button>
+            </div>
+          ) : rightTab === "providers" ? (
+            <div className="preview-actions">
+              <button className="btn small" onClick={() => loadProviders()} disabled={providersLoading}>
+                {providersLoading ? "Carregando…" : "Atualizar"}
               </button>
             </div>
           ) : rightTab === "git" ? (
@@ -1927,6 +2202,13 @@ export default function App() {
           </div>
         ) : rightTab === "caps" ? (
           <CapabilitiesPane agents={agents} models={models} caps={caps} loading={capsLoading} />
+        ) : rightTab === "providers" ? (
+          <ProvidersPane
+            integrations={integrations}
+            models={models}
+            loading={providersLoading}
+            onRefresh={loadProviders}
+          />
         ) : rightTab === "git" ? (
           <div className="git-pane">
             {gitError && <div className="preview-error">{gitError}</div>}

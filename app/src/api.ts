@@ -49,6 +49,26 @@ export type PluginInfo = {
   state?: { status?: string }
 }
 export type McpServer = { name: string; status?: unknown; title?: string }
+export type IntegrationConnection = {
+  type: "credential" | "env"
+  id?: string
+  label?: string
+  method?: "key" | "oauth" | "external"
+  name?: string
+  status?: { status?: string; message?: string; url?: string }
+}
+export type IntegrationMethod = {
+  type: "key" | "env" | "oauth" | "external" | "command"
+  label?: string
+  names?: string[]
+  id?: string
+}
+export type IntegrationInfo = {
+  id: string
+  name: string
+  methods: IntegrationMethod[]
+  connections: IntegrationConnection[]
+}
 export type SelectedElement = {
   selector: string
   tag: string
@@ -98,6 +118,14 @@ export const api = {
   commands: async () => (await request<{ data: CommandInfo[] }>(withDir("/api/command"))).data,
   plugins: async () => (await request<{ data: PluginInfo[] }>(withDir("/api/plugin"))).data,
   mcp: async () => (await request<{ data: McpServer[] }>(withDir("/api/mcp"))).data,
+  integrations: async () => (await request<{ data: IntegrationInfo[] }>(withDir("/api/integration"))).data,
+  connectIntegrationKey: (integrationID: string, key: string) =>
+    request<void>(withDir(`/api/integration/${encodeURIComponent(integrationID)}/connect/key`), {
+      method: "POST",
+      body: JSON.stringify({ key }),
+    }),
+  disconnectCredential: (credentialID: string) =>
+    request<void>(`/api/credential/${encodeURIComponent(credentialID)}`, { method: "DELETE" }),
   sessions: async () => (await request<{ data: SessionInfo[] }>(withDir("/api/session?limit=200"))).data,
   active: async () =>
     (await request<{ data: Record<string, { type: string }> }>("/api/session/active")).data,

@@ -1433,6 +1433,79 @@ pre {
   color: var(--muted);
 }
 
+.caps-badge.ok {
+  border-color: #2f5c3a;
+  color: #a8e6b0;
+  background: #14261b;
+}
+
+/* ---------- Provedores / chaves ---------- */
+.provider-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.provider-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.provider-id {
+  font-size: 10px;
+  color: var(--muted);
+  font-family: ui-monospace, monospace;
+}
+.provider-count {
+  font-size: 10px;
+  color: var(--muted);
+}
+.provider-spacer {
+  flex: 1;
+}
+.provider-sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+.provider-key-form {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.provider-key-input,
+.provider-search {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  font-family: ui-monospace, monospace;
+}
+.provider-search {
+  width: 100%;
+  font-family: inherit;
+}
+.provider-key-input:focus,
+.provider-search:focus {
+  outline: none;
+  border-color: #35598a;
+}
+.provider-ok {
+  font-size: 11px;
+  color: var(--good);
+}
+.provider-more {
+  align-self: flex-start;
+}
+
 /* Tarefas em grafo */
 .preview-title.tabs {
   flex-wrap: wrap;
