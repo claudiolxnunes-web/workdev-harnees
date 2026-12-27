@@ -1,0 +1,25 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "orquestrador",
+  "instructions": [".workdev-memory.md"],
+  "permissions": [
+    { "action": "execute", "resource": "*", "effect": "deny" },
+    { "action": "shell", "resource": "*", "effect": "ask" }
+  ],
+  "mcp": {
+    "servers": {
+      "arquivos": {
+        "type": "local",
+        "command": [
+          "bunx",
+          "@modelcontextprotocol/server-filesystem",
+          "/home/claudio-luiz-xavier-nunes/.dsh/bot/workspace/harness"
+        ],
+        "codemode": false,
+        "environment": {
+          "BUN_INSTALL_CACHE_DIR": "/home/claudio-luiz-xavier-nunes/.dsh/bot/workspace/harness/.home/cache/bunx"
+        }
+      }
+    }
+  }
+}

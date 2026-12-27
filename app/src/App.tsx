@@ -1,0 +1,1878 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import {
+  api,
+  files,
+  git,
+  preview,
+  setDirectory,
+  WORKSPACE,
+  type AgentInfo,
+  type CommandInfo,
+  type FsEntry,
+  type FsFile,
+  type FsListing,
+  type GitCommit,
+  type GitStatus,
+  type McpServer,
+  type ModelInfo,
+  type ModelRef,
+  type PermissionRequest,
+  type PluginInfo,
+  type PreviewStatus,
+  type SelectedElement,
+  type SessionInfo,
+  type SkillInfo,
+} from "./api"
+import DOMPurify from "dompurify"
+import { marked } from "marked"
+
+const MODEL_STORAGE = "workdev.model"
+const SESSION_STORAGE = "workdev.session"
+const PROJECT_STORAGE = "workdev.project"
+const AGENT_STORAGE = "workdev.agent"
+
+type Capabilities = {
+  skills: SkillInfo[]
+  commands: CommandInfo[]
+  plugins: PluginInfo[]
+  mcp: McpServer[]
+}
+
+type LiveBlock = {
+  messageID: string
+  agent?: string
+  model?: ModelRef
+  reasoning: Record<number, string>
+  text: Record<number, string>
+}
+
+const modelKey = (m: { providerID: string; id: string }) => `${m.providerID}/${m.id}`
+
+function pickDefaultModel(models: ModelInfo[]): ModelRef | null {
+  if (models.length === 0) return null
+  const saved = localStorage.getItem(MODEL_STORAGE)
+  if (saved) {
+    const found = models.find((m) => modelKey(m) === saved)
+    if (found) return { providerID: found.providerID, id: found.id }
+  }
+  const preferred =
+    models.find((m) => m.providerID === "deepseek" && m.id === "deepseek-flash") ??
+    models.find((m) => m.providerID === "deepseek") ??
+    models.find((m) => m.providerID === "ollama" && m.id === "qwen3:1.7b") ??
+    models.find((m) => m.providerID === "ollama") ??
+    models.find((m) => m.capabilities?.tools) ??
+    models[0]
+  return preferred ? { providerID: preferred.providerID, id: preferred.id } : null
+}
+
+function groupModels(models: ModelInfo[]): Map<string, ModelInfo[]> {
+  const groups = new Map<string, ModelInfo[]>()
+  for (const m of models) {
+    const list = groups.get(m.providerID) ?? []
+    list.push(m)
+    groups.set(m.providerID, list)
+  }
+  return groups
+}
+
+function shortValue(value: any, max = 90): string {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim()
+  return text.length > max ? `${text.slice(0, max)}…` : text
+}
+
+function toolSummary(part: any): string {
+  const input = part.state?.input ?? {}
+  for (const key of ["command", "filePath", "path", "description", "url", "pattern", "query"]) {
+    if (typeof input[key] === "string" && input[key]) return shortValue(input[key])
+  }
+  return ""
+}
+
+function FileTree({
+  path,
+  tree,
+  expanded,
+  openPath,
+  depth,
+  onToggleDir,
+  onOpenFile,
+}: {
+  path: string
+  tree: Record<string, FsEntry[]>
+  expanded: Record<string, boolean>
+  openPath?: string
+  depth: number
+  onToggleDir: (entry: FsEntry) => void
+  onOpenFile: (entry: FsEntry) => void
+}) {
+  const entries = tree[path] ?? []
+  return (
+    <div className="tree-children">
+      {entries.map((entry) =>
+        entry.type === "dir" ? (
+          <div key={entry.path}>
+            <button
+              className="tree-row"
+              style={{ paddingLeft: 8 + depth * 12 }}
+              onClick={() => onToggleDir(entry)}
+            >
+              <span className="tree-caret">{expanded[entry.path] ? "▾" : "▸"}</span>
+              <span className="tree-name">{entry.name}/</span>
+            </button>
+            {expanded[entry.path] && (
+              <FileTree
+                path={entry.path}
+                tree={tree}
+                expanded={expanded}
+                openPath={openPath}
+                depth={depth + 1}
+                onToggleDir={onToggleDir}
+                onOpenFile={onOpenFile}
+              />
+            )}
+          </div>
+        ) : (
+          <button
+            key={entry.path}
+            className={`tree-row file ${openPath === entry.path ? "active" : ""}`}
+            style={{ paddingLeft: 8 + depth * 12 }}
+            onClick={() => onOpenFile(entry)}
+          >
+            <span className="tree-caret">·</span>
+            <span className="tree-name">{entry.name}</span>
+          </button>
+        ),
+      )}
+    </div>
+  )
+}
+
+function resultText(state: any): string {
+  if (!Array.isArray(state?.content)) return ""
+  return state.content.map((c: any) => c.text ?? "").join("\n")
+}
+
+function ToolCard({ part }: { part: any }) {
+  const state = part.state ?? {}
+  const status = state.status ?? "pending"
+  const result = resultText(state)
+  const summary = toolSummary(part)
+  return (
+    <div className={`tool ${status === "error" ? "error" : ""} ${status === "running" ? "running" : ""}`}>
+      <div className="tool-head">
+        <span className="tool-name">⚙ {part.name}</span>
+        {summary && <span className="tool-sum">{summary}</span>}
+        <span className={`tool-status ${status}`}>{status}</span>
+      </div>
+      <details>
+        <summary>detalhes</summary>
+        <pre>{JSON.stringify(state.input ?? {}, null, 2)}</pre>
+        {result && <pre className="tool-result">{result}</pre>}
+        {state.error && <pre className="tool-err">{state.error.message ?? JSON.stringify(state.error)}</pre>}
+      </details>
+    </div>
+  )
+}
+
+function Part({ part }: { part: any }) {
+  if (part.type === "reasoning") {
+    return (
+      <details className="reasoning">
+        <summary>raciocínio</summary>
+        <pre>{part.text}</pre>
+      </details>
+    )
+  }
+  if (part.type === "text") {
+    const html = DOMPurify.sanitize(marked.parse(part.text, { async: false }) as string)
+    return <div className="text md" dangerouslySetInnerHTML={{ __html: html }} />
+  }
+  if (part.type === "tool") return <ToolCard part={part} />
+  return (
+    <details className="raw">
+      <summary>{part.type}</summary>
+      <pre>{JSON.stringify(part, null, 2)}</pre>
+    </details>
+  )
+}
+
+function elementContext(el: SelectedElement): string {
+  const lines = [`[Elemento selecionado no preview: ${el.selector}]`]
+  if (el.text) lines.push(`Texto: "${el.text}"`)
+  if (el.attrs && Object.keys(el.attrs).length > 0) {
+    lines.push(`Atributos: ${Object.entries(el.attrs).map(([k, v]) => `${k}="${v}"`).join(" ")}`)
+  }
+  if (el.html) lines.push(`HTML: ${el.html}`)
+  if (el.styles && Object.keys(el.styles).length > 0) {
+    lines.push(`Estilos: ${Object.entries(el.styles).map(([k, v]) => `${k}: ${v}`).join("; ")}`)
+  }
+  return lines.join("\n")
+}
+
+const NATIVE_TOOLS = [
+  "read", "write", "edit", "patch", "shell", "glob", "grep", "skill", "subagent", "todo", "question", "webfetch",
+  "websearch", "execute",
+]
+
+function mcpStatusLabel(status: unknown): string {
+  const raw =
+    typeof status === "string"
+      ? status
+      : status && typeof status === "object"
+        ? String(
+            (status as { status?: unknown; type?: unknown }).status ??
+              (status as { status?: unknown; type?: unknown }).type ??
+              "",
+          )
+        : ""
+  if (!raw) return "desconhecido"
+  const labels: Record<string, string> = {
+    connected: "conectado",
+    ready: "conectado",
+    pending: "conectando",
+    disabled: "desativado",
+    failed: "falhou",
+    "needs-auth": "precisa de login",
+  }
+  return labels[raw.toLowerCase()] ?? raw
+}
+
+function CapabilitiesPane({
+  agents,
+  models,
+  caps,
+  loading,
+}: {
+  agents: AgentInfo[]
+  models: ModelInfo[]
+  caps: Capabilities | null
+  loading: boolean
+}) {
+  const localPlugins = useMemo(
+    () => (caps?.plugins ?? []).filter((p) => p.source?.type !== "builtin"),
+    [caps],
+  )
+  const builtinCount = (caps?.plugins.length ?? 0) - localPlugins.length
+  const providerCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const m of models) counts.set(m.providerID, (counts.get(m.providerID) ?? 0) + 1)
+    return [...counts.entries()]
+  }, [models])
+
+  return (
+    <div className="caps-pane">
+      {loading && <div className="hint">Carregando capacidades…</div>}
+      <div className="caps-section">
+        <h3>Agentes</h3>
+        <div className="caps-list">
+          {agents.map((a) => (
+            <div key={a.id} className="caps-item">
+              <span className="caps-name">{a.id}</span>
+              <span className="caps-badge">{a.mode ?? "?"}</span>
+              {a.description && <span className="caps-meta">{a.description}</span>}
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="caps-section">
+        <h3>Ferramentas (tools)</h3>
+        <div className="caps-chips">
+          {NATIVE_TOOLS.map((t) => (
+            <span key={t} className="caps-chip">
+              {t}
+            </span>
+          ))}
+        </div>
+        <p className="caps-hint">Tools nativas do motor + tools de plugins e servidores MCP conectados.</p>
+      </div>
+      <div className="caps-section">
+        <h3>Skills</h3>
+        {caps && caps.skills.length > 0 ? (
+          <div className="caps-list">
+            {caps.skills.map((s) => (
+              <div key={s.id} className="caps-item">
+                <span className="caps-name">{s.name || s.id}</span>
+                {s.description && <span className="caps-meta">{s.description.slice(0, 140)}</span>}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="caps-hint">
+            {"Nenhuma skill encontrada. Coloque em harness/.home/config/opencode/skills/<id>/SKILL.md ou .opencode/skills/."}
+          </p>
+        )}
+      </div>
+      <div className="caps-section">
+        <h3>Prompts / comandos</h3>
+        {caps && caps.commands.length > 0 ? (
+          <div className="caps-list">
+            {caps.commands.map((c) => (
+              <div key={c.name} className="caps-item">
+                <span className="caps-name">/{c.name}</span>
+                {c.description && <span className="caps-meta">{c.description}</span>}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="caps-hint">
+            {"Crie arquivos .md em harness/.home/config/opencode/commands/ ou .opencode/commands/."}
+          </p>
+        )}
+      </div>
+      <div className="caps-section">
+        <h3>MCP</h3>
+        {caps && caps.mcp.length > 0 ? (
+          <div className="caps-list">
+            {caps.mcp.map((m) => (
+              <div key={m.name} className="caps-item">
+                <span className="caps-name">{m.title || m.name}</span>
+                <span className="caps-badge">{mcpStatusLabel(m.status)}</span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="caps-hint">
+            {"Nenhum servidor MCP conectado. Configure em opencode.json na chave mcp.servers (type: local, command: [...])."}
+          </p>
+        )}
+      </div>
+      <div className="caps-section">
+        <h3>Plugins</h3>
+        {localPlugins.length > 0 ? (
+          <div className="caps-list">
+            {localPlugins.map((p) => (
+              <div key={p.id ?? p.source?.path ?? "?"} className="caps-item">
+                <span className="caps-name">{p.id || "(sem id)"}</span>
+                <span className="caps-badge">{p.state?.status || "?"}</span>
+                {p.source?.path && <span className="caps-meta">{p.source.path}</span>}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="caps-hint">
+            {"Coloque plugins .ts em harness/.home/config/opencode/plugins/ ou .opencode/plugins/."}
+          </p>
+        )}
+        <p className="caps-hint">{builtinCount} plugin(s) embutido(s) do motor.</p>
+      </div>
+      <div className="caps-section">
+        <h3>Modelos / provedores</h3>
+        <div className="caps-chips">
+          {providerCounts.map(([p, n]) => (
+            <span key={p} className="caps-chip">
+              {p} ({n})
+            </span>
+          ))}
+        </div>
+      </div>
+      <p className="caps-hint">
+        {"Config global: harness/.home/config/opencode (agents/, commands/, skills/, plugins/, opencode.json)."}
+      </p>
+    </div>
+  )
+}
+
+function outcomeOf(s: SessionInfo, running: boolean) {
+  if (running) return { label: "Executando", tone: "running" }
+  if (s.outcome === "succeeded") return { label: "Concluído", tone: "done" }
+  if (s.outcome === "failed") return { label: "Falhou", tone: "failed" }
+  if (s.outcome === "interrupted") return { label: "Interrompido", tone: "interrupted" }
+  return { label: "Ocioso", tone: "idle" }
+}
+
+function TaskNode({
+  session,
+  active,
+  childrenOf,
+  depth,
+  currentId,
+  onSelect,
+}: {
+  session: SessionInfo
+  active: Record<string, { type: string }>
+  childrenOf: Map<string, SessionInfo[]>
+  depth: number
+  currentId: string | null
+  onSelect: (id: string) => void
+}) {
+  const running = !!active[session.id]
+  const children = childrenOf.get(session.id) ?? []
+  const waiting = !running && anyRunningInTree(childrenOf, active, session.id)
+  const status = waiting ? { label: "Aguardando subagente", tone: "waiting" } : outcomeOf(session, running)
+  const agentLabel = depth === 0 ? "Agente principal" : session.agent ?? "Subagente"
+  return (
+    <div className="task-node">
+      <button
+        className={`task-card ${running ? "running" : ""} ${session.id === currentId ? "current" : ""}`}
+        onClick={() => onSelect(session.id)}
+      >
+        <div className="task-card-top">
+          <span className={`task-agent ${depth === 0 ? "root" : ""}`}>{agentLabel}</span>
+          <span className={`task-status ${status.tone}`}>{status.label}</span>
+        </div>
+        <div className="task-title">{session.title || "(sem título)"}</div>
+        <div className="task-meta">
+          {session.model && (
+            <span>
+              {session.model.providerID}/{session.model.id}
+            </span>
+          )}
+          {typeof session.cost === "number" && session.cost > 0 && <span>US$ {session.cost.toFixed(4)}</span>}
+        </div>
+      </button>
+      {children.length > 0 && (
+        <div className="task-children">
+          {children.map((c) => (
+            <TaskNode
+              key={c.id}
+              session={c}
+              active={active}
+              childrenOf={childrenOf}
+              depth={depth + 1}
+              currentId={currentId}
+              onSelect={onSelect}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function anyRunningInTree(
+  childrenOf: Map<string, SessionInfo[]>,
+  active: Record<string, { type: string }>,
+  id: string,
+): boolean {
+  const kids = childrenOf.get(id) ?? []
+  return kids.some((k) => !!active[k.id] || anyRunningInTree(childrenOf, active, k.id))
+}
+
+function TaskGraph({
+  root,
+  active,
+  childrenOf,
+  currentId,
+  onSelect,
+}: {
+  root: SessionInfo
+  active: Record<string, { type: string }>
+  childrenOf: Map<string, SessionInfo[]>
+  currentId: string | null
+  onSelect: (id: string) => void
+}) {
+  const nodes: { s: SessionInfo; depth: number; x: number; y: number }[] = []
+  let leaf = 0
+  const rowH = 84
+  const colW = 200
+  const walk = (s: SessionInfo, depth: number): number => {
+    const kids = childrenOf.get(s.id) ?? []
+    if (kids.length === 0) {
+      const x = leaf++ * colW + colW / 2
+      nodes.push({ s, depth, x, y: depth * rowH + 30 })
+      return x
+    }
+    const xs = kids.map((k) => walk(k, depth + 1))
+    const x = (xs[0] + xs[xs.length - 1]) / 2
+    nodes.push({ s, depth, x, y: depth * rowH + 30 })
+    return x
+  }
+  walk(root, 0)
+  const width = Math.max(leaf, 1) * colW
+  const height = (Math.max(0, ...nodes.map((n) => n.depth)) + 1) * rowH + 10
+  const edges: { a: (typeof nodes)[number]; b: (typeof nodes)[number] }[] = []
+  for (const n of nodes) {
+    for (const k of childrenOf.get(n.s.id) ?? []) {
+      const kn = nodes.find((m) => m.s.id === k.id)
+      if (kn) edges.push({ a: n, b: kn })
+    }
+  }
+  return (
+    <div className="task-graph">
+      <svg viewBox={`0 0 ${width} ${height}`} width={width} height={height} role="img" aria-label="Grafo de tarefas">
+        <defs>
+          <marker id="tg-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+            <path d="M0,0 L8,4 L0,8 z" fill="#3a4a63" />
+          </marker>
+        </defs>
+        {edges.map(({ a, b }) => (
+          <path
+            key={a.s.id + b.s.id}
+            className="tg-edge"
+            markerEnd="url(#tg-arrow)"
+            d={`M ${a.x} ${a.y + 24} C ${a.x} ${(a.y + b.y) / 2}, ${b.x} ${(a.y + b.y) / 2}, ${b.x} ${b.y - 24}`}
+          />
+        ))}
+        {nodes.map((n) => {
+          const running = !!active[n.s.id]
+          const waiting = !running && anyRunningInTree(childrenOf, active, n.s.id)
+          const status = waiting ? { label: "Aguardando", tone: "waiting" } : outcomeOf(n.s, running)
+          const label = n.depth === 0 ? "Agente principal" : n.s.agent ?? "Subagente"
+          const title = n.s.title || "(sem título)"
+          return (
+            <g
+              key={n.s.id}
+              className={`tg-node ${status.tone} ${n.s.id === currentId ? "current" : ""}`}
+              transform={`translate(${n.x - 90}, ${n.y - 24})`}
+              onClick={() => onSelect(n.s.id)}
+            >
+              <rect width="180" height="48" rx="8" />
+              <text x="10" y="19" className="tg-agent">
+                {label}
+              </text>
+              <text x="10" y="36" className="tg-title">
+                {title.length > 25 ? `${title.slice(0, 25)}…` : title}
+              </text>
+              <circle cx="168" cy="14" r="4" className={`tg-dot ${status.tone}`} />
+            </g>
+          )
+        })}
+      </svg>
+    </div>
+  )
+}
+
+export default function App() {
+  const [models, setModels] = useState<ModelInfo[]>([])
+  const [model, setModel] = useState<ModelRef | null>(null)
+  const [sessions, setSessions] = useState<SessionInfo[]>([])
+  const [sessionId, setSessionId] = useState<string | null>(null)
+  const [messages, setMessages] = useState<any[]>([])
+  const [permissions, setPermissions] = useState<PermissionRequest[]>([])
+  const [childPerms, setChildPerms] = useState<PermissionRequest[]>([])
+  const [running, setRunning] = useState(false)
+  const [input, setInput] = useState("")
+  const [error, setError] = useState<string | null>(null)
+
+  const [previewState, setPreviewState] = useState<PreviewStatus | null>(null)
+  const [previewBusy, setPreviewBusy] = useState(false)
+  const [previewError, setPreviewError] = useState<string | null>(null)
+  const [reloadKey, setReloadKey] = useState(0)
+  const [showLogs, setShowLogs] = useState(false)
+  const [active, setActive] = useState<Record<string, { type: string }>>({})
+  const [rightTab, setRightTab] = useState<"preview" | "tasks" | "code" | "caps" | "git" | "memory">("preview")
+
+  const [projectDir, setProjectDir] = useState<string>(() => localStorage.getItem(PROJECT_STORAGE) || WORKSPACE)
+  const [tree, setTree] = useState<Record<string, FsEntry[]>>({})
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const [file, setFile] = useState<FsFile | null>(null)
+  const [editValue, setEditValue] = useState("")
+  const [saving, setSaving] = useState(false)
+  const [savedNote, setSavedNote] = useState("")
+  const [fileError, setFileError] = useState<string | null>(null)
+  const [fileLoading, setFileLoading] = useState(false)
+  const [picker, setPicker] = useState<FsListing | null>(null)
+
+  const [agents, setAgents] = useState<AgentInfo[]>([])
+  const [agent, setAgent] = useState<string>(() => localStorage.getItem(AGENT_STORAGE) || "orquestrador")
+  const [live, setLive] = useState<LiveBlock | null>(null)
+  const [activity, setActivity] = useState("")
+  const [inspectOn, setInspectOn] = useState(false)
+  const [selectedEl, setSelectedEl] = useState<SelectedElement | null>(null)
+  const [caps, setCaps] = useState<Capabilities | null>(null)
+  const [capsLoading, setCapsLoading] = useState(false)
+  const [taskView, setTaskView] = useState<"tree" | "graph">("tree")
+  const [gitState, setGitState] = useState<{ status: GitStatus; log: GitCommit[]; diff: string } | null>(null)
+  const [gitLoading, setGitLoading] = useState(false)
+  const [gitError, setGitError] = useState<string | null>(null)
+  const [gitNote, setGitNote] = useState("")
+  const [memValue, setMemValue] = useState("")
+  const [memSaving, setMemSaving] = useState(false)
+  const [memNote, setMemNote] = useState("")
+
+  const sessionRef = useRef<string | null>(null)
+  sessionRef.current = sessionId
+  const bottomRef = useRef<HTMLDivElement | null>(null)
+  const refreshTimer = useRef<number | null>(null)
+  const previewRef = useRef<HTMLIFrameElement | null>(null)
+  const composerRef = useRef<HTMLTextAreaElement | null>(null)
+
+  const refreshSessions = useCallback(() => {
+    api.sessions().then(setSessions).catch(() => {})
+  }, [])
+  const refreshActive = useCallback(async () => {
+    try {
+      const act = await api.active()
+      setActive(act)
+      const ids = Object.keys(act).filter((id) => id !== sessionRef.current)
+      if (ids.length === 0) return
+      const lists = await Promise.all(ids.map((id) => api.permissions(id).catch(() => [] as PermissionRequest[])))
+      setChildPerms((prev) => {
+        const kept = prev.filter((p) => !act[p.sessionID])
+        const seen = new Set(kept.map((p) => p.id))
+        return [...kept, ...lists.flat().filter((p) => !seen.has(p.id))]
+      })
+    } catch {}
+  }, [])
+  const loadDir = useCallback(async (path: string) => {
+    try {
+      const listing = await files.list(path)
+      setTree((prev) => ({ ...prev, [listing.path]: listing.entries }))
+    } catch (e) {
+      setError(String(e))
+    }
+  }, [])
+  const loadCaps = useCallback(async () => {
+    setCapsLoading(true)
+    try {
+      const [skills, commands, plugins, mcp] = await Promise.all([
+        api.skills(),
+        api.commands(),
+        api.plugins(),
+        api.mcp().catch(() => [] as McpServer[]),
+      ])
+      setCaps({ skills, commands, plugins, mcp })
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setCapsLoading(false)
+    }
+  }, [])
+
+  async function loadGit() {
+    setGitLoading(true)
+    setGitError(null)
+    try {
+      const [status, log, diff] = await Promise.all([git.status(projectDir), git.log(projectDir), git.diff(projectDir)])
+      setGitState({ status, log: log.commits ?? [], diff: diff.diff ?? "" })
+    } catch (e) {
+      setGitError(String(e))
+    } finally {
+      setGitLoading(false)
+    }
+  }
+
+  async function saveCheckpoint() {
+    try {
+      const message = gitNote.trim() || `checkpoint ${new Date().toLocaleString("pt-BR")}`
+      await git.checkpoint(projectDir, message)
+      setGitNote("")
+      await loadGit()
+    } catch (e) {
+      setGitError(String(e))
+    }
+  }
+
+  async function rollbackTo(hash: string) {
+    if (!window.confirm("Restaurar o projeto para este checkpoint? As mudanças não salvas serão perdidas.")) return
+    try {
+      await git.rollback(projectDir, hash)
+      setTree({})
+      setFile(null)
+      setEditValue("")
+      setSavedNote("")
+      await loadDir(projectDir)
+      await loadGit()
+      setReloadKey((k) => k + 1)
+    } catch (e) {
+      setGitError(String(e))
+    }
+  }
+
+  async function loadMemory() {
+    setMemNote("")
+    try {
+      const f = await files.read(`${projectDir}/.workdev-memory.md`)
+      setMemValue(f.content)
+    } catch {
+      setMemValue("")
+    }
+  }
+
+  async function saveMemory() {
+    setMemSaving(true)
+    setMemNote("")
+    try {
+      await files.write(`${projectDir}/.workdev-memory.md`, memValue)
+      setMemNote("Salvo ✓")
+    } catch (e) {
+      setMemNote(String(e))
+    } finally {
+      setMemSaving(false)
+    }
+  }
+
+  async function runAudit() {
+    if (!model) return
+    try {
+      await git.checkpoint(projectDir, "antes da auditoria").catch(() => null)
+      const created = await api.createSession(model, "orquestrador")
+      const text =
+        "Faça uma auditoria completa deste projeto: verifique qualidade do código, segurança, boas práticas, rode testes/build/lint quando existirem e liste os problemas por severidade com arquivo/linha e sugestão de correção. Não edite arquivos sem antes me avisar. Use o fluxo completo de orquestração (planejador, executores e revisor)."
+      await api.prompt(created.id, text)
+      setSessionId(created.id)
+      setMessages([])
+      setPermissions([])
+      setRunning(true)
+      setLive(null)
+      setActivity("")
+      setRightTab("tasks")
+      setTaskView("graph")
+      refreshSessions()
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  async function newSessionWith(next: ModelRef, nextAgent = agent) {
+    const created = await api.createSession(next, nextAgent || undefined)
+    setSessionId(created.id)
+    setMessages([])
+    setPermissions([])
+    setRunning(false)
+    setLive(null)
+    setActivity("")
+    refreshSessions()
+    return created
+  }
+
+  // Carga inicial: modelos (com retry no warm-up do servidor) + sessão salva/nova.
+  useEffect(() => {
+    let cancelled = false
+    setDirectory(projectDir)
+    ;(async () => {
+      try {
+        let list = await api.models()
+        for (let i = 0; i < 3 && list.length === 0; i++) {
+          await new Promise((r) => setTimeout(r, 1200))
+          list = await api.models()
+        }
+        if (cancelled) return
+        setModels(list)
+        const initial = pickDefaultModel(list)
+        setModel(initial)
+        api.sessions().then((s) => !cancelled && setSessions(s)).catch(() => {})
+        const agentList = await api.agents().catch(() => [] as AgentInfo[])
+        if (cancelled) return
+        setAgents(agentList)
+        const savedAgent = localStorage.getItem(AGENT_STORAGE)
+        const chosenAgent =
+          agentList.find((a) => a.id === savedAgent)?.id ??
+          (agentList.some((a) => a.id === "orquestrador") ? "orquestrador" : "build")
+        setAgent(chosenAgent)
+        loadDir(projectDir)
+
+        const saved = localStorage.getItem(SESSION_STORAGE)
+        if (saved) {
+          try {
+            const found = await api.session(saved)
+            if (found?.id && (!found.location?.directory || found.location.directory === projectDir)) {
+              if (cancelled) return
+              setSessionId(found.id)
+              if (found.model) setModel({ providerID: found.model.providerID, id: found.model.id })
+              if (found.agent) setAgent(found.agent)
+              return
+            }
+          } catch {
+            localStorage.removeItem(SESSION_STORAGE)
+          }
+        }
+        if (initial) await newSessionWith(initial, chosenAgent)
+      } catch (e) {
+        setError(String(e))
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // Ao trocar de sessão: carrega mensagens e permissões.
+  useEffect(() => {
+    if (!sessionId) return
+    localStorage.setItem(SESSION_STORAGE, sessionId)
+    setLive(null)
+    setActivity("")
+    let cancelled = false
+    ;(async () => {
+      try {
+        const [msgs, perms] = await Promise.all([api.messages(sessionId), api.permissions(sessionId)])
+        if (cancelled) return
+        setMessages(msgs)
+        setPermissions(perms)
+        const lastUser = [...msgs].reverse().find((m) => m.type === "user")
+        const lastIdle = [...msgs].reverse().find((m) => m.type === "idle")
+        setRunning(!!lastUser && !lastIdle)
+      } catch (e) {
+        setError(String(e))
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [sessionId])
+
+  const scheduleRefresh = useCallback(() => {
+    if (refreshTimer.current) return
+    refreshTimer.current = window.setTimeout(async () => {
+      refreshTimer.current = null
+      const sid = sessionRef.current
+      if (!sid) return
+      try {
+        const msgs = await api.messages(sid)
+        if (sessionRef.current === sid) setMessages(msgs)
+      } catch {}
+    }, 250)
+  }, [])
+
+  // SSE global do opencode.
+  useEffect(() => {
+    const es = new EventSource("/api/event")
+    const upsertLive = (messageID: string, patch: (l: LiveBlock) => LiveBlock) => {
+      setLive((prev) => {
+        const base: LiveBlock =
+          prev && prev.messageID === messageID ? prev : { messageID, reasoning: {}, text: {} }
+        return patch(base)
+      })
+    }
+    es.onmessage = (e) => {
+      let ev: any
+      try {
+        ev = JSON.parse(e.data)
+      } catch {
+        return
+      }
+      const sid: string | undefined = ev?.data?.sessionID
+      const current = sessionRef.current
+
+      if (ev.type === "permission.asked" || ev.type === "permission.replied") {
+        if (sid === current && current) {
+          api.permissions(current).then(setPermissions).catch(() => {})
+        } else if (sid) {
+          if (ev.type === "permission.asked") {
+            api
+              .permissions(sid)
+              .then((list) =>
+                setChildPerms((prev) => {
+                  const seen = new Set(prev.map((p) => p.id))
+                  return [...prev, ...list.filter((p) => !seen.has(p.id))]
+                }),
+              )
+              .catch(() => {})
+          } else {
+            const requestID: string | undefined = ev.data?.requestID
+            setChildPerms((prev) =>
+              requestID ? prev.filter((p) => p.id !== requestID) : prev.filter((p) => p.sessionID !== sid),
+            )
+          }
+        }
+        return
+      }
+      if (ev.type === "session.tool.success") {
+        const tool = ev?.data?.name
+        if (tool === "edit" || tool === "write" || tool === "patch") {
+          window.setTimeout(() => setReloadKey((k) => k + 1), 1000)
+        }
+      }
+      if (ev.type === "session.created" || ev.type === "session.deleted") {
+        refreshSessions()
+        refreshActive()
+      }
+      if (
+        ev.type === "session.execution.started" ||
+        ev.type === "session.execution.succeeded" ||
+        ev.type === "session.execution.failed" ||
+        ev.type === "session.execution.interrupted"
+      ) {
+        refreshActive()
+        refreshSessions()
+        if (sid !== current) return
+        const started = ev.type === "session.execution.started"
+        setRunning(started)
+        if (!started) {
+          setLive(null)
+          setActivity("")
+        } else {
+          setActivity("trabalhando…")
+        }
+        scheduleRefresh()
+        return
+      }
+      if (!sid || sid !== current) return
+      const d = ev.data
+      if (ev.type === "session.step.started") {
+        upsertLive(d.assistantMessageID, (l) => ({
+          ...l,
+          agent: d.agent ?? l.agent,
+          model: d.model ?? l.model,
+          reasoning: {},
+          text: {},
+        }))
+        setActivity("pensando…")
+        scheduleRefresh()
+        return
+      }
+      if (ev.type === "session.text.started") {
+        upsertLive(d.assistantMessageID, (l) => ({
+          ...l,
+          text: { ...l.text, [d.ordinal]: l.text[d.ordinal] ?? "" },
+        }))
+        setActivity("escrevendo…")
+        return
+      }
+      if (ev.type === "session.text.delta") {
+        upsertLive(d.assistantMessageID, (l) => ({
+          ...l,
+          text: { ...l.text, [d.ordinal]: (l.text[d.ordinal] ?? "") + (d.delta ?? "") },
+        }))
+        setActivity("escrevendo…")
+        return
+      }
+      if (ev.type === "session.text.ended") {
+        upsertLive(d.assistantMessageID, (l) => ({
+          ...l,
+          text: { ...l.text, [d.ordinal]: d.text ?? l.text[d.ordinal] ?? "" },
+        }))
+        return
+      }
+      if (ev.type === "session.reasoning.started") {
+        upsertLive(d.assistantMessageID, (l) => ({
+          ...l,
+          reasoning: { ...l.reasoning, [d.ordinal]: l.reasoning[d.ordinal] ?? "" },
+        }))
+        setActivity("raciocinando…")
+        return
+      }
+      if (ev.type === "session.reasoning.delta") {
+        upsertLive(d.assistantMessageID, (l) => ({
+          ...l,
+          reasoning: { ...l.reasoning, [d.ordinal]: (l.reasoning[d.ordinal] ?? "") + (d.delta ?? "") },
+        }))
+        setActivity("raciocinando…")
+        return
+      }
+      if (ev.type === "session.reasoning.ended") {
+        upsertLive(d.assistantMessageID, (l) => ({
+          ...l,
+          reasoning: { ...l.reasoning, [d.ordinal]: d.text ?? l.reasoning[d.ordinal] ?? "" },
+        }))
+        return
+      }
+      if (ev.type === "session.tool.called" || ev.type === "session.tool.input.started") {
+        setActivity(`usando ${d.name ?? "ferramenta"}…`)
+        scheduleRefresh()
+        return
+      }
+      if (ev.type === "session.tool.success" || ev.type === "session.tool.failed") {
+        setActivity("processando…")
+        scheduleRefresh()
+        return
+      }
+      if (typeof ev.type === "string" && ev.type.startsWith("session.")) scheduleRefresh()
+    }
+    return () => es.close()
+  }, [scheduleRefresh, refreshSessions, refreshActive])
+
+  // Seleção de elemento no preview (inspector injetado).
+  useEffect(() => {
+    function onMessage(e: MessageEvent) {
+      const d = e.data
+      if (!d || d.source !== "workdev-preview") return
+      if (d.type === "selected" && d.element) {
+        setSelectedEl(d.element as SelectedElement)
+        setInspectOn(false)
+        setRightTab("preview")
+        window.setTimeout(() => composerRef.current?.focus(), 0)
+      }
+    }
+    window.addEventListener("message", onMessage)
+    return () => window.removeEventListener("message", onMessage)
+  }, [])
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ block: "end" })
+  }, [messages.length, live])
+
+  // Status do preview (polling simples para logs/estado).
+  useEffect(() => {
+    let alive = true
+    preview
+      .status()
+      .then((s) => alive && setPreviewState(s))
+      .catch(() => {})
+    const timer = window.setInterval(async () => {
+      try {
+        const s = await preview.status()
+        if (alive) setPreviewState(s)
+      } catch {}
+    }, 2000)
+    return () => {
+      alive = false
+      clearInterval(timer)
+    }
+  }, [])
+
+  // Polling dos status das sessões (painel Tarefas) e dos ativos.
+  useEffect(() => {
+    refreshActive()
+    refreshSessions()
+    const timer = window.setInterval(() => {
+      refreshActive()
+      refreshSessions()
+    }, 1500)
+    return () => clearInterval(timer)
+  }, [refreshActive, refreshSessions])
+
+  const childrenOf = useMemo(() => {
+    const map = new Map<string, SessionInfo[]>()
+    for (const s of sessions) {
+      if (!s.parentID) continue
+      const arr = map.get(s.parentID) ?? []
+      arr.push(s)
+      map.set(s.parentID, arr)
+    }
+    for (const arr of map.values()) arr.sort((a, b) => (a.time?.created ?? 0) - (b.time?.created ?? 0))
+    return map
+  }, [sessions])
+  const rootSession = useMemo(() => sessions.find((s) => s.id === sessionId) ?? null, [sessions, sessionId])
+  const subagents = useMemo(() => (sessionId ? childrenOf.get(sessionId) ?? [] : []), [childrenOf, sessionId])
+  const runningSubagents = useMemo(() => subagents.filter((s) => active[s.id]).length, [subagents, active])
+  const subtreeRuns = useMemo(
+    () => (sessionId ? !!active[sessionId] || anyRunningInTree(childrenOf, active, sessionId) : false),
+    [sessionId, active, childrenOf],
+  )
+
+  const groups = useMemo(() => groupModels(models), [models])
+  const visibleMessages = useMemo(
+    () => messages.filter((m) => m.type === "user" || m.type === "assistant"),
+    [messages],
+  )
+  const agentOptions = useMemo(() => {
+    const list = agents.filter(
+      (a) => (a.mode === "primary" || a.mode === "all") && !["compaction", "title", "summary"].includes(a.id),
+    )
+    if (agent && !list.some((a) => a.id === agent)) list.push({ id: agent, mode: "primary" })
+    const order = ["orquestrador", "build", "plan"]
+    return [...list].sort((a, b) => {
+      const ia = order.indexOf(a.id)
+      const ib = order.indexOf(b.id)
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib)
+    })
+  }, [agents, agent])
+
+  function toggleInspect() {
+    const next = !inspectOn
+    setInspectOn(next)
+    previewRef.current?.contentWindow?.postMessage({ source: "workdev-harness", type: "inspect", active: next }, "*")
+  }
+
+  async function send() {
+    const typed = input.trim()
+    const selected = selectedEl
+    const sid = sessionId
+    if ((!typed && !selected) || !sid || running) return
+    const text = selected ? `${elementContext(selected)}\n\n${typed || "Altere este elemento."}` : typed
+    setInput("")
+    setSelectedEl(null)
+    setInspectOn(false)
+    setError(null)
+    try {
+      await git.checkpoint(projectDir, `antes: ${shortValue(text, 70)}`).catch(() => null)
+      await api.prompt(sid, text)
+      setRunning(true)
+      scheduleRefresh()
+    } catch (e) {
+      setError(String(e))
+      setInput(typed)
+      setSelectedEl(selected)
+    }
+  }
+
+  async function newSession() {
+    if (!model) return
+    try {
+      await newSessionWith(model)
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  async function stopRun() {
+    if (!sessionId) return
+    try {
+      const act = await api.active()
+      const ids = new Set<string>([sessionId])
+      const collect = (id: string) => {
+        for (const c of childrenOf.get(id) ?? []) {
+          ids.add(c.id)
+          collect(c.id)
+        }
+      }
+      collect(sessionId)
+      const running = [...ids].filter((id) => act[id]?.type === "running")
+      await Promise.all((running.includes(sessionId) ? running : [sessionId, ...running]).map((id) => api.interrupt(id).catch(() => null)))
+      setRunning(false)
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  async function changeModel(key: string) {
+    const found = models.find((m) => modelKey(m) === key)
+    if (!found) return
+    const next: ModelRef = { providerID: found.providerID, id: found.id }
+    setModel(next)
+    localStorage.setItem(MODEL_STORAGE, key)
+    if (sessionId) {
+      try {
+        await api.setModel(sessionId, next)
+      } catch (e) {
+        setError(String(e))
+      }
+    }
+  }
+
+  async function replyPermission(targetSession: string, id: string, decision: "once" | "always" | "reject") {
+    try {
+      await api.replyPermission(targetSession, id, decision)
+      if (targetSession === sessionRef.current) setPermissions((prev) => prev.filter((p) => p.id !== id))
+      setChildPerms((prev) => prev.filter((p) => p.id !== id))
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  async function changeAgent(next: string) {
+    setAgent(next)
+    localStorage.setItem(AGENT_STORAGE, next)
+    if (sessionId) {
+      try {
+        await api.switchAgent(sessionId, next)
+      } catch (e) {
+        setError(String(e))
+      }
+    }
+  }
+
+  async function toggleDir(entry: FsEntry) {
+    const open = !expanded[entry.path]
+    setExpanded((prev) => ({ ...prev, [entry.path]: open }))
+    if (open && !tree[entry.path]) await loadDir(entry.path)
+  }
+
+  async function openFile(entry: FsEntry) {
+    setFileError(null)
+    setFileLoading(true)
+    try {
+      const f = await files.read(entry.path)
+      setFile(f)
+      setEditValue(f.content)
+      setSavedNote("")
+      setRightTab("code")
+    } catch (e) {
+      setFileError(String(e))
+    } finally {
+      setFileLoading(false)
+    }
+  }
+
+  async function saveFile() {
+    if (!file) return
+    setSaving(true)
+    setFileError(null)
+    try {
+      const saved = await files.write(file.path, editValue)
+      setFile(saved)
+      setEditValue(saved.content)
+      setSavedNote("Salvo ✓")
+      window.setTimeout(() => setReloadKey((k) => k + 1), 250)
+    } catch (e) {
+      setFileError(String(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function openPicker(start?: string) {
+    try {
+      setPicker(await files.list(start || projectDir))
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  async function chooseProject() {
+    if (!picker) return
+    const dir = picker.path
+    setProjectDir(dir)
+    localStorage.setItem(PROJECT_STORAGE, dir)
+    setDirectory(dir)
+    setTree({})
+    setExpanded({})
+    setFile(null)
+    setEditValue("")
+    setSavedNote("")
+    setRightTab("preview")
+    setPicker(null)
+    try {
+      if (previewState?.running) {
+        setPreviewState(await preview.stop())
+      }
+    } catch {}
+    try {
+      const [list] = await Promise.all([api.models(), api.agents().then(setAgents)])
+      setModels(list)
+      const nextModel = pickDefaultModel(list)
+      if (nextModel) {
+        setModel(nextModel)
+        await newSessionWith(nextModel)
+      } else {
+        setError("O workspace selecionado não tem modelos disponíveis.")
+      }
+      loadDir(dir)
+      refreshSessions()
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  async function startPreview() {
+    setPreviewBusy(true)
+    setPreviewError(null)
+    try {
+      const s = await preview.start(projectDir === WORKSPACE ? `${WORKSPACE}/demo-site` : projectDir)
+      setPreviewState(s)
+    } catch (e) {
+      setPreviewError(String(e))
+      preview
+        .status()
+        .then(setPreviewState)
+        .catch(() => {})
+    } finally {
+      setPreviewBusy(false)
+    }
+  }
+
+  async function stopPreview() {
+    setPreviewBusy(true)
+    setInspectOn(false)
+    try {
+      setPreviewState(await preview.stop())
+    } catch (e) {
+      setPreviewError(String(e))
+    } finally {
+      setPreviewBusy(false)
+    }
+  }
+
+  return (
+    <div className="app">
+      <aside className="sidebar">
+        <div className="brand">
+          WorkDev <span>Harness</span>
+        </div>
+        <button className="btn primary new-session" onClick={newSession}>
+          + Nova sessão
+        </button>
+        <div className="session-list">
+          {sessions.map((s) => (
+            <button
+              key={s.id}
+              className={`session ${s.id === sessionId ? "active" : ""}`}
+              onClick={() => setSessionId(s.id)}
+            >
+              <span className="session-title">
+                {s.parentID ? "↳ " : ""}
+                {s.title || "(sem título)"}
+              </span>
+              <span className="session-model">
+                {s.agent ? `${s.agent} · ` : ""}
+                {s.model ? `${s.model.providerID}/${s.model.id}` : ""}
+              </span>
+            </button>
+          ))}
+        </div>
+
+        <div className="workspace" title={projectDir}>
+          {projectDir.split("/").slice(-2).join("/")}
+        </div>
+        {picker && (
+          <div className="picker-overlay" onClick={() => setPicker(null)}>
+            <div className="picker" onClick={(e) => e.stopPropagation()}>
+              <div className="picker-head">
+                <strong>Escolher pasta do projeto</strong>
+                <button className="btn small" onClick={() => setPicker(null)}>
+                  ×
+                </button>
+              </div>
+              <div className="picker-path" title={picker.path}>
+                {picker.path}
+              </div>
+              <div className="picker-list">
+                {picker.parent && (
+                  <button className="tree-row dir" onClick={() => openPicker(picker.parent!)}>
+                    <span className="tree-caret">↩</span> ..
+                  </button>
+                )}
+                {picker.entries
+                  .filter((e) => e.type === "dir")
+                  .map((e) => (
+                    <button key={e.path} className="tree-row dir" onClick={() => openPicker(e.path)}>
+                      <span className="tree-caret">▸</span>
+                      <span className="tree-name">{e.name}/</span>
+                    </button>
+                  ))}
+              </div>
+              <div className="picker-actions">
+                <button className="btn primary" onClick={chooseProject}>
+                  Usar esta pasta
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </aside>
+
+      <section className="chat-pane">
+        <header className="topbar">
+          <div className="topbar-title">Chat</div>
+          <div className="topbar-right">
+            <select
+              className="model-select"
+              value={model ? modelKey(model) : ""}
+              onChange={(e) => changeModel(e.target.value)}
+            >
+              {[...groups.entries()].map(([provider, list]) => (
+                <optgroup key={provider} label={provider}>
+                  {list.map((m) => (
+                    <option key={modelKey(m)} value={modelKey(m)}>
+                      {m.name || m.id}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+            <select
+              className="model-select agent-select"
+              value={agent}
+              onChange={(e) => changeAgent(e.target.value)}
+              title="Agente"
+            >
+              {agentOptions.map((a) => (
+                <option key={a.id} value={a.id} title={a.description}>
+                  {a.id}
+                </option>
+              ))}
+            </select>
+            <span className={`dot ${subtreeRuns ? "running" : "idle"}`} title={subtreeRuns ? "executando" : "ocioso"} />
+          </div>
+        </header>
+
+        {error && (
+          <div className="error-bar">
+            <span>{error}</span>
+            <button onClick={() => setError(null)}>×</button>
+          </div>
+        )}
+
+        <div className="messages">
+          {visibleMessages.length === 0 && (
+            <div className="empty-chat">
+              <h2>Bora construir</h2>
+              <p>
+                Peça uma mudança no projeto <code>{projectDir.split("/").slice(-2).join("/")}</code>. O preview à
+                direita atualiza sozinho.
+              </p>
+            </div>
+          )}
+          {visibleMessages.map((m) =>
+            m.type === "user" ? (
+              <div key={m.id} className="msg user">
+                <div className="bubble">{m.text}</div>
+              </div>
+            ) : (
+              <div key={m.id} className={`msg assistant ${m.finish === "error" ? "failed" : ""}`}>
+                <div className="role">
+                  {m.agent ?? "assistant"} · {m.model?.providerID}/{m.model?.id}
+                </div>
+                {(m.content ?? []).map((part: any, i: number) => (
+                  <Part key={i} part={part} />
+                ))}
+                {m.error && <div className="msg-error">{m.error.message ?? m.error.type}</div>}
+              </div>
+            ),
+          )}
+          {live && !visibleMessages.some((m) => m.id === live.messageID) && (
+            <div className="msg assistant live">
+              <div className="role">
+                {live.agent ?? "assistant"}
+                {live.model ? ` · ${live.model.providerID}/${live.model.id}` : ""} ·{" "}
+                <span className="live-flag">ao vivo</span>
+              </div>
+              {Object.entries(live.reasoning)
+                .sort((a, b) => Number(a[0]) - Number(b[0]))
+                .map(([ordinal, text]) => (
+                  <details key={`r${ordinal}`} className="reasoning">
+                    <summary>raciocinando…</summary>
+                    <pre>{text}</pre>
+                  </details>
+                ))}
+              {Object.entries(live.text)
+                .sort((a, b) => Number(a[0]) - Number(b[0]))
+                .map(([ordinal, text]) => (
+                  <div key={`t${ordinal}`} className="text live-text">
+                    {text}
+                    <span className="live-cursor">▌</span>
+                  </div>
+                ))}
+              {Object.keys(live.text).length === 0 && <div className="live-wait">…</div>}
+            </div>
+          )}
+          {running && (
+            <div className="activity">
+              <span className="spinner" />
+              <span>{activity || "trabalhando…"}</span>
+            </div>
+          )}
+          <div ref={bottomRef} />
+        </div>
+
+        {permissions.map((p) => (
+          <div key={p.id} className="permission">
+            <div className="permission-head">
+              ⚠ {p.action} <span className="perm-res">{p.resources?.join(", ")}</span>
+            </div>
+            {p.message && <div className="permission-msg">{p.message}</div>}
+            <div className="permission-actions">
+              <button className="btn allow" onClick={() => replyPermission(p.sessionID, p.id, "once")}>
+                Permitir
+              </button>
+              <button className="btn allow" onClick={() => replyPermission(p.sessionID, p.id, "always")}>
+                Sempre
+              </button>
+              <button className="btn deny" onClick={() => replyPermission(p.sessionID, p.id, "reject")}>
+                Negar
+              </button>
+            </div>
+          </div>
+        ))}
+
+        {childPerms.map((p) => {
+          const owner = sessions.find((s) => s.id === p.sessionID)
+          return (
+            <div key={p.id} className="permission child">
+              <div className="permission-head">
+                ⚠ {p.action} <span className="perm-res">{p.resources?.join(", ")}</span>
+                <span className="perm-owner">
+                  {owner?.agent ?? "subagente"} · {owner?.title ?? p.sessionID.slice(-6)}
+                </span>
+              </div>
+              {p.message && <div className="permission-msg">{p.message}</div>}
+              <div className="permission-actions">
+                <button className="btn allow" onClick={() => replyPermission(p.sessionID, p.id, "once")}>
+                  Permitir
+                </button>
+                <button className="btn allow" onClick={() => replyPermission(p.sessionID, p.id, "always")}>
+                  Sempre
+                </button>
+                <button className="btn deny" onClick={() => replyPermission(p.sessionID, p.id, "reject")}>
+                  Negar
+                </button>
+              </div>
+            </div>
+          )
+        })}
+
+        <div className="composer">
+          {selectedEl && (
+            <div className="el-chip">
+              <span className="el-chip-tag">{selectedEl.tag}</span>
+              <span className="el-chip-sel" title={selectedEl.selector}>
+                {selectedEl.selector.length > 42 ? "…" + selectedEl.selector.slice(-42) : selectedEl.selector}
+              </span>
+              {selectedEl.text && <span className="el-chip-text">“{selectedEl.text.slice(0, 48)}”</span>}
+              <button
+                className="el-chip-x"
+                title="Remover elemento selecionado"
+                onClick={() => setSelectedEl(null)}
+              >
+                ×
+              </button>
+            </div>
+          )}
+          <textarea
+            ref={composerRef}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault()
+                send()
+              }
+            }}
+            placeholder={
+              selectedEl
+                ? "Descreva o que mudar neste elemento… (Enter envia)"
+                : "Digite aqui sua mensagem para o agente… (Enter envia, Shift+Enter quebra linha)"
+            }
+            rows={3}
+          />
+          <div className="composer-actions">
+            {running || subtreeRuns ? (
+              <button className="btn danger" onClick={stopRun}>
+                Parar
+              </button>
+            ) : (
+              <button className="btn primary" onClick={send} disabled={(!input.trim() && !selectedEl) || !sessionId}>
+                Enviar
+              </button>
+            )}
+          </div>
+        </div>
+      </section>
+
+      <section className="preview-pane">
+        <div className="preview-head">
+          <div className="preview-title tabs">
+            <button
+              className={`tab ${rightTab === "preview" ? "active" : ""}`}
+              onClick={() => setRightTab("preview")}
+            >
+              Preview
+            </button>
+            <button
+              className={`tab ${rightTab === "code" ? "active" : ""}`}
+              onClick={() => {
+                setRightTab("code")
+                if (!tree[projectDir]) loadDir(projectDir)
+              }}
+            >
+              Código
+            </button>
+            <button
+              className={`tab ${rightTab === "tasks" ? "active" : ""}`}
+              onClick={() => setRightTab("tasks")}
+            >
+              Tarefas{subagents.length > 0 ? ` (${subagents.length})` : ""}
+            </button>
+            <button
+              className={`tab ${rightTab === "caps" ? "active" : ""}`}
+              onClick={() => {
+                setRightTab("caps")
+                loadCaps()
+              }}
+            >
+              Capacidades
+            </button>
+            <button
+              className={`tab ${rightTab === "git" ? "active" : ""}`}
+              onClick={() => {
+                setRightTab("git")
+                loadGit()
+              }}
+            >
+              Git
+            </button>
+            <button
+              className={`tab ${rightTab === "memory" ? "active" : ""}`}
+              onClick={() => {
+                setRightTab("memory")
+                loadMemory()
+              }}
+            >
+              Memória
+            </button>
+          </div>
+          {rightTab === "preview" ? (
+            <div className="preview-actions">
+              {previewState?.running ? (
+                <>
+                  <button className={`btn ${inspectOn ? "primary" : ""}`} onClick={toggleInspect}>
+                    {inspectOn ? "Selecionando…" : "Selecionar elemento"}
+                  </button>
+                  <button className="btn" onClick={() => setReloadKey((k) => k + 1)}>
+                    Recarregar
+                  </button>
+                  {previewState.url && (
+                    <a className="btn" href={previewState.url} target="_blank" rel="noreferrer">
+                      Abrir
+                    </a>
+                  )}
+                  <button className="btn danger" onClick={stopPreview} disabled={previewBusy}>
+                    Parar
+                  </button>
+                </>
+              ) : (
+                <button className="btn primary" onClick={startPreview} disabled={previewBusy}>
+                  {previewBusy ? "Iniciando…" : "Iniciar preview"}
+                </button>
+              )}
+            </div>
+          ) : rightTab === "tasks" ? (
+            <div className="preview-actions">
+              <button
+                className={`btn small ${taskView === "tree" ? "primary" : ""}`}
+                onClick={() => setTaskView("tree")}
+              >
+                Árvore
+              </button>
+              <button
+                className={`btn small ${taskView === "graph" ? "primary" : ""}`}
+                onClick={() => setTaskView("graph")}
+              >
+                Grafo
+              </button>
+              <span className="task-count">
+                {subagents.length} subagente(s) · {runningSubagents} executando
+              </span>
+            </div>
+          ) : rightTab === "caps" ? (
+            <div className="preview-actions">
+              <button className="btn small" onClick={() => loadCaps()} disabled={capsLoading}>
+                {capsLoading ? "Carregando…" : "Atualizar"}
+              </button>
+            </div>
+          ) : rightTab === "git" ? (
+            <div className="preview-actions">
+              <button className="btn small" onClick={runAudit} disabled={!model}>
+                Auditar projeto
+              </button>
+              <button className="btn small" onClick={() => loadGit()} disabled={gitLoading}>
+                {gitLoading ? "Carregando…" : "Atualizar"}
+              </button>
+            </div>
+          ) : rightTab === "memory" ? (
+            <div className="preview-actions">
+              <button className="btn primary small" onClick={saveMemory} disabled={memSaving}>
+                {memSaving ? "Salvando…" : "Salvar"}
+              </button>
+            </div>
+          ) : (
+            <div className="preview-actions">
+              {file && <span className="file-size">{(file.size / 1024).toFixed(1)} KB</span>}
+            </div>
+          )}
+        </div>
+        {rightTab === "preview" ? (
+          <>
+            {previewError && <div className="preview-error">{previewError}</div>}
+            {inspectOn && (
+              <div className="inspect-banner">Clique em um elemento do preview para pedir uma mudança.</div>
+            )}
+            <div className="preview-body">
+              {previewState?.running && previewState.url ? (
+                <iframe
+                  ref={previewRef}
+                  key={`${previewState.url}-${reloadKey}`}
+                  src="/preview/inspect"
+                  title="Preview"
+                  onLoad={() => {
+                    if (inspectOn) {
+                      previewRef.current?.contentWindow?.postMessage(
+                        { source: "workdev-harness", type: "inspect", active: true },
+                        "*",
+                      )
+                    }
+                  }}
+                />
+              ) : (
+                <div className="preview-empty">
+                  <p>Nenhum preview rodando.</p>
+                  <p className="hint">Inicia o dev server do projeto e mostra aqui.</p>
+                </div>
+              )}
+            </div>
+            <div className="preview-logs">
+              <button className="logs-toggle" onClick={() => setShowLogs((v) => !v)}>
+                {showLogs ? "▾" : "▸"} Logs
+              </button>
+              {showLogs && <pre>{previewState?.logs || "(sem logs)"}</pre>}
+            </div>
+          </>
+        ) : rightTab === "tasks" ? (
+          <div className="tasks-pane">
+            {sessionId ? (
+              taskView === "graph" ? (
+                <>
+                  <TaskGraph
+                    root={rootSession ?? { id: sessionId, title: "Sessão atual" }}
+                    active={active}
+                    childrenOf={childrenOf}
+                    currentId={sessionId}
+                    onSelect={setSessionId}
+                  />
+                  {subagents.length === 0 && (
+                    <div className="task-empty">
+                      <p>Nenhum subagente ainda.</p>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="task-tree">
+                  <TaskNode
+                    session={rootSession ?? { id: sessionId, title: "Sessão atual" }}
+                    active={active}
+                    childrenOf={childrenOf}
+                    depth={0}
+                    currentId={sessionId}
+                    onSelect={setSessionId}
+                  />
+                  {subagents.length === 0 && (
+                    <div className="task-empty">
+                      <p>Nenhum subagente ainda.</p>
+                      <p className="hint">
+                        Peça algo como: “Use o subagente explore para mapear o projeto e me resumir a estrutura.”
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )
+            ) : (
+              <div className="preview-empty">
+                <p>Selecione uma sessão.</p>
+              </div>
+            )}
+          </div>
+        ) : rightTab === "caps" ? (
+          <CapabilitiesPane agents={agents} models={models} caps={caps} loading={capsLoading} />
+        ) : rightTab === "git" ? (
+          <div className="git-pane">
+            {gitError && <div className="preview-error">{gitError}</div>}
+            {gitLoading && !gitState ? (
+              <div className="hint">Carregando Git…</div>
+            ) : gitState ? (
+              <>
+                <div>
+                  <div className="git-branch">
+                    {gitState.status.repo
+                      ? `branch: ${gitState.status.branch || "(sem commits ainda)"}`
+                      : "Este projeto ainda não é um repositório Git (será criado no primeiro checkpoint)."}
+                  </div>
+                  <div className="git-files">
+                    {gitState.status.files.length === 0 ? (
+                      <span className="hint">Sem alterações desde o último checkpoint.</span>
+                    ) : (
+                      gitState.status.files.map((f) => (
+                        <span key={f.path} className={`git-file ${f.status}`} title={f.code}>
+                          {f.status === "untracked" ? "?" : f.code} {f.path}
+                        </span>
+                      ))
+                    )}
+                  </div>
+                </div>
+                <div className="git-checkpoint">
+                  <input
+                    value={gitNote}
+                    onChange={(e) => setGitNote(e.target.value)}
+                    placeholder="Mensagem do checkpoint (ex.: antes do ajuste do título)"
+                  />
+                  <button className="btn primary" onClick={saveCheckpoint} disabled={gitLoading}>
+                    Salvar checkpoint
+                  </button>
+                </div>
+                <div className="git-section-title">Checkpoints</div>
+                <div className="git-commits">
+                  {gitState.log.length === 0 ? (
+                    <div className="hint">
+                      Nenhum checkpoint ainda. O primeiro é criado ao enviar uma mensagem ou salvar aqui.
+                    </div>
+                  ) : (
+                    gitState.log.map((c) => (
+                      <div key={c.hash} className="git-commit">
+                        <div className="git-commit-info">
+                          <div className="git-commit-subject">{c.subject}</div>
+                          <div className="git-commit-meta">
+                            <code>{c.short}</code> · {c.author} · {c.date}
+                          </div>
+                        </div>
+                        <button className="btn small" onClick={() => rollbackTo(c.hash)}>
+                          Restaurar
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+                <div className="git-section-title">Diff atual</div>
+                <pre className="git-diff">{gitState.diff || "(sem diff)"}</pre>
+              </>
+            ) : null}
+          </div>
+        ) : rightTab === "memory" ? (
+          <div className="memory-pane">
+            <div className="memory-head">
+              <div>
+                <div className="memory-title">Memória do projeto</div>
+                <div className="hint">
+                  .workdev-memory.md — o agente lê automaticamente como instruções do projeto.
+                </div>
+              </div>
+            </div>
+            {memNote && <div className="memory-note">{memNote}</div>}
+            <textarea
+              className="memory-editor"
+              value={memValue}
+              onChange={(e) => setMemValue(e.target.value)}
+              placeholder="Decisões arquiteturais, convenções, preferências do projeto…"
+              spellCheck={false}
+            />
+          </div>
+        ) : (
+          <div className="code-pane">
+            <div className="code-side">
+              <div className="project-box">
+                <div className="project-path" title={projectDir}>
+                  {projectDir.split("/").slice(-2).join("/")}
+                </div>
+                <button className="btn small" onClick={() => openPicker()}>
+                  Trocar pasta
+                </button>
+              </div>
+              <div className="file-tree">
+                {tree[projectDir] ? (
+                  <FileTree
+                    path={projectDir}
+                    tree={tree}
+                    expanded={expanded}
+                    openPath={file?.path}
+                    depth={0}
+                    onToggleDir={toggleDir}
+                    onOpenFile={openFile}
+                  />
+                ) : (
+                  <div className="hint">Carregando…</div>
+                )}
+              </div>
+              {fileLoading && <div className="hint">Abrindo arquivo…</div>}
+              {fileError && <div className="preview-error">{fileError}</div>}
+            </div>
+            <div className="code-main">
+              {file ? (
+                <>
+                  <div className="editor-head">
+                    <span className="file-view-head" title={file.path}>
+                      {file.path}
+                    </span>
+                    <span className="hint">
+                      {savedNote || (editValue !== file.content ? "alterações não salvas" : "salvo")}
+                    </span>
+                    <button
+                      className="btn primary small"
+                      onClick={saveFile}
+                      disabled={saving || editValue === file.content}
+                    >
+                      {saving ? "Salvando…" : "Salvar"}
+                    </button>
+                  </div>
+                  <textarea
+                    className="editor"
+                    value={editValue}
+                    onChange={(e) => {
+                      setEditValue(e.target.value)
+                      setSavedNote("")
+                    }}
+                    spellCheck={false}
+                  />
+                </>
+              ) : (
+                <div className="preview-empty">
+                  <p>Escolha um arquivo na árvore à esquerda.</p>
+                  <p className="hint">Você pode editar aqui e salvar; o preview atualiza na hora.</p>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+    </div>
+  )
+}

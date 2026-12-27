@@ -1,0 +1,186 @@
+export const WORKSPACE = __WORKSPACE__
+
+let directory = WORKSPACE
+export function setDirectory(dir: string) {
+  directory = dir
+}
+export function getDirectory() {
+  return directory
+}
+
+export type ModelRef = { providerID: string; id: string; variant?: string }
+
+export type ModelInfo = {
+  providerID: string
+  id: string
+  name?: string
+  capabilities?: { tools?: boolean }
+  limit?: { context?: number }
+}
+
+export type SessionInfo = {
+  id: string
+  parentID?: string | null
+  agent?: string
+  outcome?: "succeeded" | "failed" | "interrupted"
+  title?: string
+  model?: ModelRef
+  cost?: number
+  time?: { created?: number; updated?: number; busy?: number; idle?: number }
+  location?: { directory?: string }
+}
+
+export type AgentInfo = {
+  id: string
+  mode?: string
+  description?: string
+}
+
+export type FsEntry = { name: string; path: string; type: "dir" | "file"; size: number }
+export type FsListing = { path: string; name: string; parent: string | null; entries: FsEntry[] }
+export type FsFile = { path: string; name: string; size: number; content: string }
+
+export type SkillInfo = { id: string; name?: string; description?: string; path?: string }
+export type CommandInfo = { name: string; description?: string }
+export type PluginInfo = {
+  id?: string
+  source?: { type?: string; path?: string }
+  features?: Record<string, boolean>
+  state?: { status?: string }
+}
+export type McpServer = { name: string; status?: unknown; title?: string }
+export type SelectedElement = {
+  selector: string
+  tag: string
+  text: string
+  attrs?: Record<string, string>
+  styles?: Record<string, string>
+  html?: string
+  rect?: { x: number; y: number; width: number; height: number }
+}
+
+export type PermissionRequest = {
+  id: string
+  sessionID: string
+  action: string
+  resources: string[]
+  message?: string
+  metadata?: Record<string, unknown>
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
+  })
+  if (!res.ok) {
+    const text = await res.text().catch(() => "")
+    let message = text
+    try {
+      const body = JSON.parse(text) as { message?: string; error?: string }
+      message = body.message ?? body.error ?? text
+    } catch {}
+    throw new Error(`${res.status} — ${message.slice(0, 500)}`)
+  }
+  if (res.status === 204) return undefined as T
+  return (await res.json()) as T
+}
+
+const withDir = (path: string) => {
+  const separator = path.includes("?") ? "&" : "?"
+  return `${path}${separator}directory=${encodeURIComponent(directory)}`
+}
+
+export const api = {
+  models: async () => (await request<{ data: ModelInfo[] }>(withDir("/api/model"))).data,
+  agents: async () => (await request<{ data: AgentInfo[] }>(withDir("/api/agent"))).data,
+  skills: async () => (await request<{ data: SkillInfo[] }>(withDir("/api/skill"))).data,
+  commands: async () => (await request<{ data: CommandInfo[] }>(withDir("/api/command"))).data,
+  plugins: async () => (await request<{ data: PluginInfo[] }>(withDir("/api/plugin"))).data,
+  mcp: async () => (await request<{ data: McpServer[] }>(withDir("/api/mcp"))).data,
+  sessions: async () => (await request<{ data: SessionInfo[] }>(withDir("/api/session?limit=200"))).data,
+  active: async () =>
+    (await request<{ data: Record<string, { type: string }> }>("/api/session/active")).data,
+  session: async (sessionID: string) =>
+    (await request<{ data: SessionInfo }>(withDir(`/api/session/${encodeURIComponent(sessionID)}`))).data,
+  createSession: async (model: ModelRef, agent?: string) =>
+    (
+      await request<{ data: SessionInfo }>("/api/session", {
+        method: "POST",
+        body: JSON.stringify({
+          title: "Nova sessão",
+          model,
+          ...(agent ? { agent } : {}),
+          location: { directory },
+        }),
+      })
+    ).data,
+  messages: async (sessionID: string) =>
+    (await request<{ data: any[] }>(`/api/session/${encodeURIComponent(sessionID)}/message?limit=200&order=asc`)).data,
+  prompt: (sessionID: string, text: string) =>
+    request<any>(`/api/session/${encodeURIComponent(sessionID)}/prompt`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+  interrupt: (sessionID: string) =>
+    request<void>(`/api/session/${encodeURIComponent(sessionID)}/interrupt`, { method: "POST" }),
+  setModel: (sessionID: string, model: ModelRef) =>
+    request<any>(`/api/session/${encodeURIComponent(sessionID)}/model`, {
+      method: "POST",
+      body: JSON.stringify({ model }),
+    }),
+  switchAgent: (sessionID: string, agent: string) =>
+    request<any>(`/api/session/${encodeURIComponent(sessionID)}/agent`, {
+      method: "POST",
+      body: JSON.stringify({ agent }),
+    }),
+  permissions: async (sessionID: string) =>
+    (await request<{ data: PermissionRequest[] }>(`/api/session/${encodeURIComponent(sessionID)}/permission`)).data,
+  replyPermission: (sessionID: string, requestID: string, decision: "once" | "always" | "reject") =>
+    request<void>(
+      `/api/session/${encodeURIComponent(sessionID)}/permission/${encodeURIComponent(requestID)}/reply`,
+      { method: "POST", body: JSON.stringify({ decision }) },
+    ),
+}
+
+export type PreviewStatus = {
+  running: boolean
+  url: string | null
+  dir: string | null
+  command: string | null
+  script: string | null
+  error: string | null
+  startedAt: number | null
+  logs: string
+}
+
+export const preview = {
+  status: () => request<PreviewStatus>("/preview/status"),
+  start: (dir: string) => request<PreviewStatus>("/preview/start", { method: "POST", body: JSON.stringify({ dir }) }),
+  stop: () => request<PreviewStatus>("/preview/stop", { method: "POST", body: JSON.stringify({}) }),
+}
+
+export const files = {
+  list: (path: string) => request<FsListing>(`/preview/fs/list?path=${encodeURIComponent(path)}`),
+  read: (path: string) => request<FsFile>(`/preview/fs/read?path=${encodeURIComponent(path)}`),
+  write: (path: string, content: string) =>
+    request<FsFile>("/preview/fs/write", { method: "POST", body: JSON.stringify({ path, content }) }),
+}
+
+export type GitFile = { path: string; code: string; status: string }
+export type GitCommit = { hash: string; short: string; subject: string; date: string; author: string }
+export type GitStatus = { repo: boolean; branch: string | null; files: GitFile[] }
+export type GitLog = { repo: boolean; commits: GitCommit[] }
+
+export const git = {
+  status: (dir: string) => request<GitStatus>(`/preview/git/status?dir=${encodeURIComponent(dir)}`),
+  log: (dir: string) => request<GitLog>(`/preview/git/log?dir=${encodeURIComponent(dir)}`),
+  diff: (dir: string) => request<{ repo: boolean; diff: string }>(`/preview/git/diff?dir=${encodeURIComponent(dir)}`),
+  checkpoint: (dir: string, message: string) =>
+    request<{ ok: boolean; hash: string | null; message: string }>("/preview/git/checkpoint", {
+      method: "POST",
+      body: JSON.stringify({ dir, message }),
+    }),
+  rollback: (dir: string, hash: string) =>
+    request<{ ok: boolean }>("/preview/git/rollback", { method: "POST", body: JSON.stringify({ dir, hash }) }),
+}

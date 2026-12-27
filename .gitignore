@@ -1,0 +1,28 @@
+# Runtime e dependências
+.bun/
+.bun-harness/
+.home/*
+!.home/config/
+.home/config/*
+!.home/config/opencode/
+.home2/
+node_modules/
+**/node_modules/
+**/dist/
+**/.vite/
+**/coverage/
+**/bun.lockb
+
+# Repos próprios (têm git próprio)
+/engine/
+/playground/
+
+# Segredos
+.env
+.env.*
+*.pem
+*.key
+
+# Logs e temporários
+*.log
+.DS_Store
