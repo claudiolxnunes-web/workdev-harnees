@@ -152,7 +152,9 @@ function setProject(rawDir: string) {
     throw new Error("Projeto fora da pasta permitida.")
   }
   if (!statSync(dir).isDirectory()) throw new Error("O projeto precisa ser uma pasta.")
-  if (state.proc) stop()
+  // O app reenvia a pasta atual ao carregar; seguir só derruba o preview quando
+  // o projeto muda de verdade.
+  if (state.proc && dir !== projectRoot) stop()
   projectRoot = dir
   return { projectRoot }
 }
