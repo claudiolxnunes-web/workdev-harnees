@@ -10,6 +10,8 @@
 import { spawn, type ChildProcess } from "node:child_process"
 import { timingSafeEqual } from "node:crypto"
 import {
+  accessSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdtempSync,
@@ -236,10 +238,55 @@ function isSensitivePath(path: string) {
 }
 
 function runGit(dir: string, args: string[], extraEnv: Record<string, string> = {}) {
-  const res = Bun.spawnSync(["git", "-C", dir, ...args], {
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: "/nonexistent",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_SYSTEM: "/dev/null",
+    GIT_ATTR_NOSYSTEM: "1",
+    GIT_PAGER: "cat",
+    PAGER: "cat",
+    GIT_EDITOR: "false",
+    GIT_SEQUENCE_EDITOR: "false",
+    ...extraEnv,
+  }
+  const overrides = [
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.attributesFile=/dev/null",
+    "-c", "core.untrackedCache=false",
+  ]
+  // Filtros definidos no .git/config do projeto (inclusive via include): neutraliza
+  // clean/smudge/process antes de qualquer comando que possa executá-los.
+  try {
+    const cfg = Bun.spawnSync(["git", "-C", dir, "config", "--name-only", "--get-regexp", "^filter\\."], {
+      stdout: "pipe",
+      stderr: "pipe",
+      env,
+    })
+    if (cfg.exitCode === 0) {
+      const names = new Set<string>()
+      for (const line of cfg.stdout.toString().split("\n")) {
+        const m = line.trim().match(/^filter\.(.+)\.(clean|smudge|process|required)$/)
+        if (m) names.add(m[1])
+      }
+      for (const name of names) {
+        overrides.push(
+          "-c", `filter.${name}.clean=cat`,
+          "-c", `filter.${name}.smudge=cat`,
+          "-c", `filter.${name}.process=`,
+          "-c", `filter.${name}.required=false`,
+        )
+      }
+    }
+  } catch {}
+  const res = Bun.spawnSync(["git", "-C", dir, "--no-pager", ...overrides, ...args], {
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", ...extraEnv },
+    env,
   })
   return { ok: res.exitCode === 0, stdout: res.stdout.toString(), stderr: res.stderr.toString() }
 }
@@ -332,7 +379,7 @@ function gitDiff(rawDir?: string | null) {
   if (!isRepo(dir)) return { repo: false, diff: "" }
   const hasHead = runGit(dir, ["rev-parse", "--verify", "HEAD"]).ok
   let diff = hasHead
-    ? runGit(dir, ["diff", "HEAD", "--no-color", "--", ".", ...SENSITIVE_EXCLUDES]).stdout
+    ? runGit(dir, ["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--no-color", "--", ".", ...SENSITIVE_EXCLUDES]).stdout
     : ""
   const untracked = runGit(dir, ["ls-files", "--others", "--exclude-standard"]).stdout.split("\n").filter(Boolean)
   for (const f of untracked.slice(0, 8)) {
@@ -340,7 +387,7 @@ function gitDiff(rawDir?: string | null) {
     try {
       const st = statSync(join(dir, f))
       if (!st.isFile() || st.size > 60_000) continue
-      const out = runGit(dir, ["diff", "--no-index", "--no-color", "/dev/null", f], {
+      const out = runGit(dir, ["diff", "--no-ext-diff", "--no-textconv", "--no-index", "--no-color", "/dev/null", f], {
         GIT_OPTIONAL_LOCKS: "0",
       }).stdout
       if (out) diff += out
@@ -415,7 +462,7 @@ function restorePlan(dir: string, hash: string) {
   const currentTree = snapshotTree(dir)
   const files: RestoreFile[] = []
   if (targetTree !== currentTree) {
-    const out = runGit(dir, ["diff", "--name-status", "-z", targetTree, currentTree]).stdout
+    const out = runGit(dir, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", targetTree, currentTree]).stdout
     const parts = out.split("\0").filter(Boolean)
     for (let i = 0; i < parts.length; ) {
       const raw = parts[i]
@@ -582,6 +629,41 @@ function guard(req: Request, url: URL): Response | null {
   return null
 }
 
+function executableFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false
+    accessSync(path, fsConstants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Launcher do sandbox. FALHA FECHADA: env definido inválido ou binário local ausente/sem X_OK recusa o preview. */
+function sandboxLauncher(): { path?: string; error?: string } {
+  const fromEnv = process.env.WORKDEV_SANDBOX_BIN
+  if (fromEnv !== undefined) {
+    if (!fromEnv.trim()) {
+      return { error: "Isolamento indisponível: WORKDEV_SANDBOX_BIN está vazio. Rode ./start.sh ou aponte para .home/bin/landlock-run." }
+    }
+    if (!existsSync(fromEnv)) {
+      return { error: `Isolamento indisponível: WORKDEV_SANDBOX_BIN aponta para um caminho inexistente (${fromEnv}).` }
+    }
+    if (!executableFile(fromEnv)) {
+      return { error: `Isolamento indisponível: ${fromEnv} não tem permissão de execução.` }
+    }
+    return { path: fromEnv }
+  }
+  const local = resolve(import.meta.dir, "../.home/bin/landlock-run")
+  if (!existsSync(local)) {
+    return { error: "Isolamento indisponível: .home/bin/landlock-run não encontrado. Rode ./start.sh." }
+  }
+  if (!executableFile(local)) {
+    return { error: `Isolamento indisponível: ${local} não tem permissão de execução. Rode ./start.sh.` }
+  }
+  return { path: local }
+}
+
 async function start(rawDir: string) {
   if (state.proc) throw new Error("Já existe um preview rodando — pare antes de iniciar outro.")
   const dir = ensureAllowed(rawDir)
@@ -603,17 +685,15 @@ async function start(rawDir: string) {
   state.startedAt = Date.now()
 
   // O processo do preview não recebe tokens/senhas/chaves do harness.
-  const childEnv: Record<string, string> = {}
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value === undefined || /TOKEN|SECRET|PASSWORD|API_KEY|DSH_/i.test(key)) continue
-    childEnv[key] = value
+  // O dev server roda dentro do sandbox (Landlock): escrita só no projeto aberto,
+  // sistema em leitura, sem $HOME real/.home e com ambiente limpo pelo launcher.
+  const launcher = sandboxLauncher()
+  if (!launcher.path) {
+    throw new Error(launcher.error ?? "Isolamento indisponível.")
   }
-  childEnv.FORCE_COLOR = "0"
-  childEnv.NO_COLOR = "1"
-
-  const proc = spawn(bun, args, {
+  const proc = spawn(launcher.path, ["--root", projectRoot, "--", bun, ...args], {
     cwd: dir,
-    env: childEnv,
+    env: { PATH: "/usr/local/bin:/usr/bin:/bin", WORKDEV_SANDBOX_ROOT: projectRoot },
     stdio: ["ignore", "pipe", "pipe"],
     detached: true,
   })

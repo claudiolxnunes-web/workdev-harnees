@@ -28,3 +28,6 @@ node_modules/
 # Logs e temporários
 *.log
 .DS_Store
+
+# Provas locais (scripts e fixtures de teste)
+.proof/
