@@ -361,8 +361,18 @@ function withTempIndex<T>(fn: (env: Record<string, string>) => T): T {
 /** Árvore Git do estado atual da pasta (inclui não commitados; exclui ignorados, .env e chaves). */
 function snapshotTree(dir: string): string {
   return withTempIndex((env) => {
-    const add = runGit(dir, ["add", "-A", "--", ".", ...SENSITIVE_EXCLUDES], env)
+    // `git add -A` já respeita o .gitignore (inclusive .env ignorado). Passar
+    // `:(exclude)` para um arquivo ignorado faz o git abortar o add, então a
+    // exclusão de sensíveis é feita depois, tirando-os do índice temporário.
+    const add = runGit(dir, ["add", "-A", "--", "."], env)
     if (!add.ok) throw new Error(`git add falhou: ${add.stderr.trim()}`)
+    const listed = runGit(dir, ["ls-files", "-z"], env)
+    if (!listed.ok) throw new Error(`git ls-files falhou: ${listed.stderr.trim()}`)
+    const sensitive = listed.stdout.split("\0").filter(Boolean).filter(isSensitivePath)
+    if (sensitive.length) {
+      const rm = runGit(dir, ["update-index", "--force-remove", "--", ...sensitive], env)
+      if (!rm.ok) throw new Error(`git update-index falhou: ${rm.stderr.trim()}`)
+    }
     const tree = runGit(dir, ["write-tree"], env)
     if (!tree.ok) throw new Error(`git write-tree falhou: ${tree.stderr.trim()}`)
     return tree.stdout.trim()
