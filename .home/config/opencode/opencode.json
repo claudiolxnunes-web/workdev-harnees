@@ -16,6 +16,31 @@
       "effect": "ask"
     },
     {
+      "action": "shell",
+      "resource": "*secret*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*preview-token*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*engine-password*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*.home*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*../.h*",
+      "effect": "deny"
+    },
+    {
       "action": "external_directory",
       "resource": "*",
       "effect": "deny"

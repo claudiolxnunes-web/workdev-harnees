@@ -5,6 +5,8 @@
 !.home/config/
 .home/config/*
 !.home/config/opencode/
+# Segredos locais (nunca commitar)
+.home/secrets/
 .home2/
 node_modules/
 **/node_modules/

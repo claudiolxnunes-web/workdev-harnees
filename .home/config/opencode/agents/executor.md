@@ -13,6 +13,22 @@ permissions:
   - action: shell
     resource: "*"
     effect: ask
+  # Segredos locais: nunca via shell do executor (regras depois do ask para prevalecerem)
+  - action: shell
+    resource: "*secret*"
+    effect: deny
+  - action: shell
+    resource: "*preview-token*"
+    effect: deny
+  - action: shell
+    resource: "*engine-password*"
+    effect: deny
+  - action: shell
+    resource: "*.home*"
+    effect: deny
+  - action: shell
+    resource: "*../.h*"
+    effect: deny
 ---
 Você é um EXECUTOR. Cumpra exatamente a tarefa recebida; não amplie o escopo.
 
