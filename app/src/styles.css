@@ -2176,3 +2176,94 @@ pre {
   color: #a8e6b0;
   background: #14261b;
 }
+
+/* ---------- Anexos do chat ---------- */
+.composer.dragging {
+  outline: 2px dashed var(--accent);
+  outline-offset: -6px;
+  background: rgba(122, 162, 247, 0.06);
+}
+.attach-list {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.attach-chip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 320px;
+  padding: 5px 7px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg);
+  font-size: 12px;
+}
+.attach-thumb {
+  width: 32px;
+  height: 32px;
+  object-fit: cover;
+  border-radius: 6px;
+  flex: none;
+}
+.attach-icon {
+  flex: none;
+}
+.attach-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.attach-size {
+  color: var(--muted);
+  flex: none;
+}
+.attach-x {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 4px;
+}
+.attach-x:hover {
+  color: var(--bad);
+}
+.btn.attach {
+  white-space: nowrap;
+}
+.bubble-files {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 6px;
+}
+.bubble-files:last-child {
+  margin-bottom: 0;
+}
+.bubble-image,
+.bubble-video {
+  display: block;
+  max-width: min(360px, 100%);
+  max-height: 300px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+}
+.bubble-audio {
+  max-width: 300px;
+}
+.bubble-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  text-decoration: none;
+  word-break: break-all;
+}
+.bubble-file:hover {
+  text-decoration: underline;
+}

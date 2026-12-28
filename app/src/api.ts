@@ -94,6 +94,8 @@ export type SelectedElement = {
   rect?: { x: number; y: number; width: number; height: number }
 }
 
+export type PromptFile = { uri: string; name?: string }
+
 export type PermissionRequest = {
   id: string
   sessionID: string
@@ -159,10 +161,10 @@ export const api = {
     ).data,
   messages: async (sessionID: string) =>
     (await request<{ data: any[] }>(`/api/session/${encodeURIComponent(sessionID)}/message?limit=200&order=asc`)).data,
-  prompt: (sessionID: string, text: string) =>
+  prompt: (sessionID: string, text: string, files?: PromptFile[]) =>
     request<any>(`/api/session/${encodeURIComponent(sessionID)}/prompt`, {
       method: "POST",
-      body: JSON.stringify({ text }),
+      body: JSON.stringify(files && files.length > 0 ? { text, files } : { text }),
     }),
   interrupt: (sessionID: string) =>
     request<void>(`/api/session/${encodeURIComponent(sessionID)}/interrupt`, { method: "POST" }),

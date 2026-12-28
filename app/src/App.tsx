@@ -25,6 +25,7 @@ import {
   type PermissionRequest,
   type PluginInfo,
   type PreviewStatus,
+  type PromptFile,
   type RestoreFile,
   type RollbackPreview,
   type SelectedElement,
@@ -48,6 +49,7 @@ const ROLE_AGENTS: { id: string; label: string }[] = [
 ]
 // O preview é servido numa origem própria (porta 8790), separada do app (5273).
 const PREVIEW_ORIGIN = "http://127.0.0.1:8790"
+const MAX_ATTACH_BYTES = 20 * 1024 * 1024
 
 type Capabilities = {
   skills: SkillInfo[]
@@ -62,6 +64,15 @@ type LiveBlock = {
   model?: ModelRef
   reasoning: Record<number, string>
   text: Record<number, string>
+}
+
+type AttachmentKind = "image" | "video" | "audio" | "file"
+
+type PendingAttachment = {
+  id: string
+  file: File
+  kind: AttachmentKind
+  previewUrl?: string
 }
 
 const modelKey = (m: { providerID: string; id: string }) => `${m.providerID}/${m.id}`
@@ -118,6 +129,42 @@ function fmtContext(n: number | undefined): string {
 function fmtMoney(n: number): string {
   if (!n) return "US$ 0"
   return `US$ ${n < 1 ? n.toFixed(4) : n.toFixed(2)}`
+}
+
+function attachmentKind(mime: string): AttachmentKind {
+  if (mime.startsWith("image/")) return "image"
+  if (mime.startsWith("video/")) return "video"
+  if (mime.startsWith("audio/")) return "audio"
+  return "file"
+}
+
+function fmtBytes(n: number): string {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(reader.error ?? new Error("falha ao ler o arquivo"))
+    reader.readAsDataURL(file)
+  })
+}
+
+function filesFromMessage(message: any): PromptFile[] | undefined {
+  const list = Array.isArray(message?.files) ? message.files : []
+  const out: PromptFile[] = []
+  for (const f of list) {
+    if (!f) continue
+    if (typeof f.data === "string" && f.data) {
+      out.push({ uri: `data:${f.mime ?? "application/octet-stream"};base64,${f.data}`, name: f.name })
+    } else if (typeof f.uri === "string" && f.uri.trim() !== "") {
+      out.push({ uri: f.uri, name: f.name })
+    }
+  }
+  return out.length > 0 ? out : undefined
 }
 
 function agentRoleLabel(id: string | undefined): string {
@@ -1544,6 +1591,8 @@ export default function App() {
   const [childPerms, setChildPerms] = useState<PermissionRequest[]>([])
   const [running, setRunning] = useState(false)
   const [input, setInput] = useState("")
+  const [pendingFiles, setPendingFiles] = useState<PendingAttachment[]>([])
+  const [draggingFiles, setDraggingFiles] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   const [previewState, setPreviewState] = useState<PreviewStatus | null>(null)
@@ -1607,12 +1656,14 @@ export default function App() {
   const fallbacksRef = useRef<Record<string, string[]>>(fallbacks)
   fallbacksRef.current = fallbacks
   const sentTextRef = useRef<Record<string, string>>({})
+  const sentFilesRef = useRef<Record<string, PromptFile[] | undefined>>({})
   const fallbackAttemptRef = useRef<Record<string, number>>({})
   const fallbackBusyRef = useRef<Set<string>>(new Set())
   const bottomRef = useRef<HTMLDivElement | null>(null)
   const refreshTimer = useRef<number | null>(null)
   const previewRef = useRef<HTMLIFrameElement | null>(null)
   const composerRef = useRef<HTMLTextAreaElement | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   const refreshSessions = useCallback(() => {
     api.sessions().then(setSessions).catch(() => {})
@@ -1896,7 +1947,8 @@ export default function App() {
     const lastUser = [...messagesRef.current].reverse().find((m: any) => m.type === "user")
     const text =
       sentTextRef.current[sid] ?? (typeof lastUser?.text === "string" ? lastUser.text.trim() : "")
-    if (!text) return
+    const attached = sentFilesRef.current[sid] ?? filesFromMessage(lastUser)
+    if (!text && (!attached || attached.length === 0)) return
     const slash = nextKey.indexOf("/")
     const next: ModelRef = { providerID: nextKey.slice(0, slash), id: nextKey.slice(slash + 1) }
     fallbackBusyRef.current.add(sid)
@@ -1908,7 +1960,7 @@ export default function App() {
       setFallbackNote(`⚠ ${currentKey || "modelo atual"} falhou (${reason}) — tentando com ${nextKey}.`)
       for (let attempt = 0; ; attempt++) {
         try {
-          await api.prompt(sid, text)
+          await api.prompt(sid, text, attached)
           break
         } catch (e) {
           if (attempt >= 2) throw e
@@ -2251,25 +2303,78 @@ export default function App() {
     const typed = input.trim()
     const selected = selectedEl
     const sid = sessionId
-    if ((!typed && !selected) || !sid || running) return
+    const pending = pendingFiles
+    if ((!typed && !selected && pending.length === 0) || !sid || running) return
     const text = selected ? `${elementContext(selected)}\n\n${typed || "Altere este elemento."}` : typed
+    let attached: PromptFile[] | undefined
+    if (pending.length > 0) {
+      try {
+        attached = await Promise.all(
+          pending.map(async (p) => ({ uri: await readFileAsDataUrl(p.file), name: p.file.name })),
+        )
+      } catch (e) {
+        setError(`Não foi possível ler o anexo: ${String(e)}`)
+        return
+      }
+    }
     setInput("")
     setSelectedEl(null)
+    setPendingFiles([])
+    for (const p of pending) if (p.previewUrl) URL.revokeObjectURL(p.previewUrl)
     setInspectOn(false)
     setError(null)
     setFallbackNote(null)
     fallbackAttemptRef.current[sid] = 0
     sentTextRef.current[sid] = text
+    sentFilesRef.current[sid] = attached
     try {
-      await git.checkpoint(projectDir, `antes: ${shortValue(text, 70)}`).catch(() => null)
-      await api.prompt(sid, text)
+      const label = text || pending.map((p) => p.file.name).join(", ")
+      await git.checkpoint(projectDir, `antes: ${shortValue(label, 70)}`).catch(() => null)
+      await api.prompt(sid, text, attached)
       setRunning(true)
       scheduleRefresh()
     } catch (e) {
       setError(String(e))
       setInput(typed)
       setSelectedEl(selected)
+      setPendingFiles(
+        pending.map((p) => ({
+          ...p,
+          previewUrl: p.kind === "image" || p.kind === "video" ? URL.createObjectURL(p.file) : undefined,
+        })),
+      )
     }
+  }
+
+  function addFiles(list: File[]) {
+    if (list.length === 0) return
+    const rejected: string[] = []
+    const next: PendingAttachment[] = []
+    for (const file of list) {
+      if (file.size > MAX_ATTACH_BYTES) {
+        rejected.push(`${file.name} (${fmtBytes(file.size)})`)
+        continue
+      }
+      const kind = attachmentKind(file.type ?? "")
+      next.push({
+        id: `${Date.now()}-${next.length}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        kind,
+        previewUrl: kind === "image" || kind === "video" ? URL.createObjectURL(file) : undefined,
+      })
+    }
+    if (rejected.length > 0) setError(`Acima de 20 MB, não anexado: ${rejected.join(", ")}`)
+    if (next.length > 0) {
+      setPendingFiles((prev) => [...prev, ...next])
+    }
+  }
+
+  function removePendingFile(id: string) {
+    setPendingFiles((prev) => {
+      const target = prev.find((p) => p.id === id)
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
+      return prev.filter((p) => p.id !== id)
+    })
   }
 
   async function newSession() {
@@ -2641,7 +2746,49 @@ export default function App() {
           {visibleMessages.map((m) =>
             m.type === "user" ? (
               <div key={m.id} className="msg user">
-                <div className="bubble">{m.text}</div>
+                <div className="bubble">
+                  {(m.files ?? []).length > 0 && (
+                    <div className="bubble-files">
+                      {(m.files as any[]).map((f, i) => {
+                        const src =
+                          typeof f?.data === "string" && f.data
+                            ? `data:${f.mime ?? "application/octet-stream"};base64,${f.data}`
+                            : typeof f?.uri === "string" && !f.uri.startsWith("media:")
+                              ? f.uri
+                              : undefined
+                        const name = f?.name ?? "anexo"
+                        const mime = String(f?.mime ?? "")
+                        if (src && mime.startsWith("image/")) {
+                          return (
+                            <a key={i} href={src} target="_blank" rel="noreferrer" title={name}>
+                              <img className="bubble-image" src={src} alt={name} />
+                            </a>
+                          )
+                        }
+                        if (src && mime.startsWith("video/")) {
+                          return (
+                            <video key={i} className="bubble-video" src={src} controls preload="metadata" title={name} />
+                          )
+                        }
+                        if (src && mime.startsWith("audio/")) {
+                          return <audio key={i} className="bubble-audio" src={src} controls />
+                        }
+                        return src ? (
+                          <a key={i} className="bubble-file" href={src} download={name} title={name}>
+                            <span>📎</span>
+                            <span>{name}</span>
+                          </a>
+                        ) : (
+                          <span key={i} className="bubble-file">
+                            <span>📎</span>
+                            <span>{name}</span>
+                          </span>
+                        )
+                      })}
+                    </div>
+                  )}
+                  {m.text && <div className="bubble-text">{m.text}</div>}
+                </div>
               </div>
             ) : (
               <div key={m.id} className={`msg assistant ${m.finish === "error" ? "failed" : ""}`}>
@@ -2736,7 +2883,23 @@ export default function App() {
           )
         })}
 
-        <div className="composer">
+        <div
+          className={`composer${draggingFiles ? " dragging" : ""}`}
+          onDragOver={(e) => {
+            if (e.dataTransfer?.types?.includes("Files")) {
+              e.preventDefault()
+              setDraggingFiles(true)
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDraggingFiles(false)
+          }}
+          onDrop={(e) => {
+            e.preventDefault()
+            setDraggingFiles(false)
+            addFiles(Array.from(e.dataTransfer?.files ?? []))
+          }}
+        >
           {selectedEl && (
             <div className="el-chip">
               <span className="el-chip-tag">{selectedEl.tag}</span>
@@ -2753,10 +2916,42 @@ export default function App() {
               </button>
             </div>
           )}
+          {pendingFiles.length > 0 && (
+            <div className="attach-list">
+              {pendingFiles.map((p) => (
+                <div key={p.id} className="attach-chip" title={p.file.name}>
+                  {p.previewUrl && p.kind === "image" ? (
+                    <img className="attach-thumb" src={p.previewUrl} alt={p.file.name} />
+                  ) : p.previewUrl && p.kind === "video" ? (
+                    <video className="attach-thumb" src={p.previewUrl} muted preload="metadata" />
+                  ) : (
+                    <span className="attach-icon">📎</span>
+                  )}
+                  <span className="attach-name">{p.file.name}</span>
+                  <span className="attach-size">{fmtBytes(p.file.size)}</span>
+                  <button
+                    type="button"
+                    className="attach-x"
+                    title="Remover anexo"
+                    onClick={() => removePendingFile(p.id)}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <textarea
             ref={composerRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            onPaste={(e) => {
+              const pasted = Array.from(e.clipboardData?.files ?? [])
+              if (pasted.length > 0) {
+                e.preventDefault()
+                addFiles(pasted)
+              }
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault()
@@ -2771,12 +2966,36 @@ export default function App() {
             rows={3}
           />
           <div className="composer-actions">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                const list = Array.from(e.target.files ?? [])
+                e.target.value = ""
+                addFiles(list)
+              }}
+            />
+            <button
+              type="button"
+              className="btn attach"
+              title="Anexar arquivos, imagens, vídeos ou áudios (até 20 MB cada)"
+              disabled={!sessionId}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              📎 Anexar
+            </button>
             {running || subtreeRuns ? (
               <button className="btn danger" onClick={stopRun}>
                 Parar
               </button>
             ) : (
-              <button className="btn primary" onClick={send} disabled={(!input.trim() && !selectedEl) || !sessionId}>
+              <button
+                className="btn primary"
+                onClick={send}
+                disabled={(!input.trim() && !selectedEl && pendingFiles.length === 0) || !sessionId}
+              >
                 Enviar
               </button>
             )}
