@@ -114,6 +114,68 @@ function isFreeModel(m: ModelInfo): boolean {
   return c.input === 0 && c.output === 0
 }
 
+type CheckStatus = "ok" | "fail" | "testing"
+type ModelCheck = { status: CheckStatus; error?: string; at?: number }
+type ProviderCheck = ModelCheck & { model?: string }
+type HealthState = { models: Record<string, ModelCheck>; providers: Record<string, ProviderCheck> }
+
+const HEALTH_STORAGE = "workdev.modelHealth"
+const HEALTH_TTL = 10 * 60 * 1000
+
+function loadHealth(): HealthState {
+  try {
+    const raw = localStorage.getItem(HEALTH_STORAGE)
+    if (!raw) return { models: {}, providers: {} }
+    const parsed = JSON.parse(raw) as Partial<HealthState>
+    const models: Record<string, ModelCheck> = {}
+    for (const [k, v] of Object.entries(parsed.models ?? {})) {
+      if (v && (v.status === "ok" || v.status === "fail")) models[k] = { status: v.status, error: v.error, at: v.at }
+    }
+    const providers: Record<string, ProviderCheck> = {}
+    for (const [k, v] of Object.entries(parsed.providers ?? {})) {
+      if (v && (v.status === "ok" || v.status === "fail")) {
+        providers[k] = { status: v.status, error: v.error, at: v.at, model: v.model }
+      }
+    }
+    return { models, providers }
+  } catch {
+    return { models: {}, providers: {} }
+  }
+}
+
+function saveHealth(h: HealthState) {
+  try {
+    const strip = <T extends ModelCheck>(map: Record<string, T>) => {
+      const out: Record<string, T> = {}
+      for (const [k, v] of Object.entries(map)) if (v.status !== "testing") out[k] = v
+      return out
+    }
+    localStorage.setItem(
+      HEALTH_STORAGE,
+      JSON.stringify({ models: strip(h.models), providers: strip(h.providers) }),
+    )
+  } catch {}
+}
+
+function checkSymbol(c?: ModelCheck): string {
+  if (!c) return ""
+  return c.status === "ok" ? "✓" : c.status === "fail" ? "✗" : "…"
+}
+
+function checkFresh(c?: ModelCheck, ttl = HEALTH_TTL): boolean {
+  return !!c && c.status !== "testing" && Date.now() - (c.at ?? 0) < ttl
+}
+
+function modelOptionLabel(m: ModelInfo, health: HealthState): string {
+  const sym = checkSymbol(health.models[modelKey(m)])
+  return `${sym ? `${sym} ` : ""}${m.name || m.id}`
+}
+
+function providerOptionLabel(provider: string, health: HealthState): string {
+  const sym = checkSymbol(health.providers[provider])
+  return sym ? `${provider} ${sym}` : provider
+}
+
 function fmtPrice(n: number): string {
   if (n === 0) return "0"
   return n < 0.01 ? n.toFixed(4) : String(Number(n.toFixed(4)))
@@ -483,6 +545,8 @@ const POPULAR_PROVIDERS = [
   "cerebras",
   "cohere",
   "perplexity",
+  "cloudflare-workers-ai",
+  "cloudflare-ai-gateway",
   "azure",
   "amazon-bedrock",
   "google-vertex",
@@ -511,24 +575,38 @@ function ProviderRow({
 }) {
   const [open, setOpen] = useState(false)
   const [key, setKey] = useState("")
+  const [answers, setAnswers] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState("")
   const [done, setDone] = useState("")
   const cred = provider.connections.find((c) => c.type === "credential" && c.method === "key")
   const env = provider.connections.find((c) => c.type === "env")
   const connected = provider.connections.length > 0
-  const canKey = provider.methods.some((m) => m.type === "key")
+  const keyMethod = provider.methods.find((m) => m.type === "key")
+  const fields = useMemo(() => (keyMethod?.form ?? []).filter((f) => !f.hidden), [keyMethod])
+  const canKey = !!keyMethod
+  const missingFields = fields.some((f) => f.required && !(answers[f.key] ?? "").trim())
 
   async function connect(e: React.FormEvent) {
     e.preventDefault()
     const value = key.trim()
+    const answer: Record<string, string> = {}
+    for (const f of fields) {
+      const v = (answers[f.key] ?? "").trim()
+      if (f.required && !v) {
+        setErr(`Preencha: ${f.title || f.key}`)
+        return
+      }
+      if (v) answer[f.key] = v
+    }
     if (!value) return
     setBusy(true)
     setErr("")
     setDone("")
     try {
-      await api.connectIntegrationKey(provider.id, value)
+      await api.connectIntegrationKey(provider.id, value, answer)
       setKey("")
+      setAnswers({})
       setOpen(false)
       setDone("Chave salva ✓")
       onRefresh()
@@ -592,6 +670,40 @@ function ProviderRow({
       )}
       {open && canKey && (
         <form className="provider-key-form" onSubmit={connect} autoComplete="off">
+          {fields.map((f) => (
+            <label key={f.key} className="provider-field">
+              <span>
+                {f.title || f.key}
+                {f.required ? " *" : ""}
+              </span>
+              {f.options && f.options.length > 0 ? (
+                <select
+                  className="provider-key-input"
+                  value={answers[f.key] ?? ""}
+                  onChange={(e) => setAnswers((a) => ({ ...a, [f.key]: e.target.value }))}
+                  aria-label={f.title || f.key}
+                >
+                  <option value="">(escolher)</option>
+                  {f.options.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  className="provider-key-input"
+                  placeholder={f.placeholder || f.key}
+                  value={answers[f.key] ?? ""}
+                  onChange={(e) => setAnswers((a) => ({ ...a, [f.key]: e.target.value }))}
+                  aria-label={f.title || f.key}
+                  spellCheck={false}
+                />
+              )}
+              {f.description && <span className="provider-sub">{f.description}</span>}
+            </label>
+          ))}
           <input
             type="password"
             className="provider-key-input"
@@ -602,7 +714,7 @@ function ProviderRow({
             spellCheck={false}
             aria-label={`Chave de API de ${provider.name}`}
           />
-          <button className="btn primary small" type="submit" disabled={!key.trim() || busy}>
+          <button className="btn primary small" type="submit" disabled={!key.trim() || missingFields || busy}>
             {busy ? "Salvando…" : "Salvar chave"}
           </button>
         </form>
@@ -618,11 +730,15 @@ function ProvidersPane({
   models,
   loading,
   onRefresh,
+  health,
+  onTestProviders,
 }: {
   integrations: IntegrationInfo[]
   models: ModelInfo[]
   loading: boolean
   onRefresh: () => void
+  health: HealthState
+  onTestProviders: () => void
 }) {
   const [search, setSearch] = useState("")
   const [showAll, setShowAll] = useState(false)
@@ -654,6 +770,8 @@ function ProvidersPane({
       .sort((a, b) => a.name.localeCompare(b.name))
     return [...popular, ...rest]
   }, [keyable, byId, query, showAll])
+  const anyTesting = Object.values(health.providers).some((c) => c.status === "testing")
+  const testedProviders = [...modelCounts.keys()].filter((p) => health.providers[p])
 
   return (
     <div className="caps-pane">
@@ -662,8 +780,8 @@ function ProvidersPane({
         <h3>Modelos liberados agora</h3>
         <div className="caps-chips">
           {[...modelCounts.entries()].map(([p, n]) => (
-            <span key={p} className="caps-chip">
-              {p} ({n})
+            <span key={p} className="caps-chip" title={health.providers[p]?.error ?? undefined}>
+              {providerOptionLabel(p, health)} ({n})
             </span>
           ))}
         </div>
@@ -671,6 +789,42 @@ function ProvidersPane({
           Ao salvar a chave de um provedor, os modelos dele entram nesta lista na hora e ficam disponíveis no
           seletor de modelo e para os agentes.
         </p>
+      </div>
+      <div className="caps-section">
+        <h3>Disponibilidade real dos provedores</h3>
+        <p className="caps-hint">
+          Testa um modelo representativo de cada provedor com um "ping" mínimo — custa poucos tokens e pode
+          consumir cota grátis. Depois, os seletores mostram ✓ (respondeu) ou ✗ (falhou), com o erro no título da
+          opção; o resultado fica guardado por 10 minutos.
+        </p>
+        <button
+          className="btn primary small"
+          onClick={onTestProviders}
+          disabled={anyTesting || models.length === 0}
+          title="Escolhe o modelo mais barato com tools de cada provedor e faz uma chamada mínima"
+        >
+          {anyTesting ? "Testando provedores…" : "Testar provedores"}
+        </button>
+        {testedProviders.length > 0 && (
+          <div className="health-list">
+            {testedProviders.map((p) => {
+              const c = health.providers[p]
+              return (
+                <div key={p} className="health-row" title={c.error ?? undefined}>
+                  <span className={c.status === "ok" ? "health-ok" : c.status === "testing" ? "health-testing" : "health-fail"}>
+                    {checkSymbol(c)}
+                  </span>
+                  <strong>{byId.get(p)?.name ?? p}</strong>
+                  <span className="provider-id">{p}</span>
+                  {c.model && <span className="health-model">testado: {c.model}</span>}
+                  {c.status === "fail" && c.error && (
+                    <span className="health-error">{shortValue(c.error, 180)}</span>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
       </div>
       <div className="caps-section">
         <h3>Provedores conectados</h3>
@@ -731,12 +885,16 @@ type AgentPermissionDraft = {
 function AgentEditor({
   agent,
   models,
+  health,
+  onCheckModel,
   creating,
   onSaved,
   onCancel,
 }: {
   agent: AgentConfigFile
   models: ModelInfo[]
+  health: HealthState
+  onCheckModel: (key: string, force?: boolean) => void
   creating?: boolean
   onSaved: (agent: AgentConfigFile) => void
   onCancel?: () => void
@@ -759,6 +917,7 @@ function AgentEditor({
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null)
   const groups = useMemo(() => groupModels(models), [models])
+  const check = draft.model ? health.models[draft.model] : undefined
   const set = (patch: Partial<typeof draft>) => setDraft((d) => ({ ...d, ...patch }))
   const setRule = (index: number, patch: Partial<AgentPermissionDraft>) =>
     setDraft((d) => ({
@@ -850,18 +1009,57 @@ function AgentEditor({
         </label>
         <label className="agent-field">
           <span>Modelo</span>
-          <select className="agent-input" value={draft.model} onChange={(e) => set({ model: e.target.value })}>
-            <option value="">(padrão do motor)</option>
-            {[...groups.entries()].map(([provider, list]) => (
-              <optgroup key={provider} label={provider}>
-                {list.map((m) => (
-                  <option key={modelKey(m)} value={modelKey(m)}>
-                    {m.name || m.id}
-                  </option>
-                ))}
-              </optgroup>
-            ))}
-          </select>
+          <div className="model-with-test">
+            <select
+              className="agent-input"
+              value={draft.model}
+              onChange={(e) => {
+                const next = e.target.value
+                set({ model: next })
+                if (next) onCheckModel(next)
+              }}
+            >
+              <option value="">(padrão do motor)</option>
+              {[...groups.entries()].map(([provider, list]) => (
+                <optgroup key={provider} label={providerOptionLabel(provider, health)}>
+                  {list.map((m) => (
+                    <option key={modelKey(m)} value={modelKey(m)} title={health.models[modelKey(m)]?.error}>
+                      {modelOptionLabel(m, health)}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="btn small"
+              disabled={!draft.model || check?.status === "testing"}
+              onClick={() => draft.model && onCheckModel(draft.model, true)}
+              title="Faz uma chamada mínima ao modelo pelo motor para ver se ele responde"
+            >
+              {check?.status === "testing" ? "Testando…" : "Testar"}
+            </button>
+          </div>
+          {draft.model && (
+            <span
+              className={
+                check?.status === "ok"
+                  ? "health-ok"
+                  : check?.status === "fail"
+                    ? "health-fail"
+                    : "health-testing"
+              }
+              title={check?.error}
+            >
+              {!check
+                ? "ainda não testado"
+                : check.status === "testing"
+                  ? "testando…"
+                  : check.status === "ok"
+                    ? "✓ disponível"
+                    : `✗ indisponível — ${shortValue(check.error ?? "erro", 140)}`}
+            </span>
+          )}
         </label>
       </div>
       <label className="agent-field">
@@ -951,9 +1149,13 @@ function AgentEditor({
 function AgentsPane({
   models,
   onChanged,
+  health,
+  onCheckModel,
 }: {
   models: ModelInfo[]
   onChanged: (name: string, model: string | null) => void
+  health: HealthState
+  onCheckModel: (key: string, force?: boolean) => void
 }) {
   const [list, setList] = useState<AgentConfigFile[] | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
@@ -1022,6 +1224,8 @@ function AgentsPane({
           key="novo-agente"
           agent={{ name: "", description: "", mode: "subagent", model: null, permissions: [], prompt: "" }}
           models={models}
+          health={health}
+          onCheckModel={onCheckModel}
           creating
           onSaved={(saved) => {
             setCreating(false)
@@ -1042,6 +1246,8 @@ function AgentsPane({
           key={current.name}
           agent={current}
           models={models}
+          health={health}
+          onCheckModel={onCheckModel}
           onSaved={(saved) => {
             setList((prev) => (prev ?? []).map((a) => (a.name === saved.name ? saved : a)))
             setFlash(`Agente "${saved.name}" salvo ✓ — o motor recarrega na hora.`)
@@ -1066,6 +1272,8 @@ function RoutingPane({
   onChangeRoleModel,
   fallbacks,
   onChangeFallbacks,
+  health,
+  onCheckModel,
 }: {
   models: ModelInfo[]
   sessions: SessionInfo[]
@@ -1073,6 +1281,8 @@ function RoutingPane({
   onChangeRoleModel: (agent: string, model: string) => void
   fallbacks: Record<string, string[]>
   onChangeFallbacks: (next: Record<string, string[]>) => void
+  health: HealthState
+  onCheckModel: (key: string, force?: boolean) => void
 }) {
   const draftFrom = (source: Record<string, string[]>) =>
     Object.fromEntries(
@@ -1197,15 +1407,19 @@ function RoutingPane({
       key={key}
       className="model-select"
       value={value}
-      onChange={(e) => onChange(e.target.value)}
+      onChange={(e) => {
+        const next = e.target.value
+        onChange(next)
+        if (next) onCheckModel(next)
+      }}
       aria-label={label}
     >
       <option value="">{placeholder}</option>
       {[...groups.entries()].map(([provider, list]) => (
-        <optgroup key={provider} label={provider}>
+        <optgroup key={provider} label={providerOptionLabel(provider, health)}>
           {list.map((m) => (
-            <option key={modelKey(m)} value={modelKey(m)}>
-              {m.name || m.id}
+            <option key={modelKey(m)} value={modelKey(m)} title={health.models[modelKey(m)]?.error}>
+              {modelOptionLabel(m, health)}
             </option>
           ))}
         </optgroup>
@@ -1644,6 +1858,7 @@ export default function App() {
   const [rollbackPlan, setRollbackPlan] = useState<RollbackPreview | null>(null)
   const [rollbackBusy, setRollbackBusy] = useState(false)
   const [restoreNote, setRestoreNote] = useState("")
+  const [health, setHealth] = useState<HealthState>(() => loadHealth())
 
   const sessionRef = useRef<string | null>(null)
   sessionRef.current = sessionId
@@ -1664,6 +1879,9 @@ export default function App() {
   const previewRef = useRef<HTMLIFrameElement | null>(null)
   const composerRef = useRef<HTMLTextAreaElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const healthRef = useRef(health)
+  healthRef.current = health
+  const testingModelsRef = useRef<Set<string>>(new Set())
 
   const refreshSessions = useCallback(() => {
     api.sessions().then(setSessions).catch(() => {})
@@ -1724,6 +1942,93 @@ export default function App() {
       setFallbacks(r.fallbacks ?? {})
     } catch {}
   }, [])
+
+  const updateHealth = useCallback((patch: (h: HealthState) => HealthState) => {
+    setHealth((prev) => {
+      const next = patch(prev)
+      saveHealth(next)
+      return next
+    })
+  }, [])
+
+  // Testa um modelo de verdade pelo motor e guarda o resultado no localStorage (por 10 min).
+  const checkModel = useCallback(
+    async (key: string, force = false) => {
+      const slash = key.indexOf("/")
+      if (slash <= 0) return
+      const providerID = key.slice(0, slash)
+      const id = key.slice(slash + 1)
+      if (!providerID || !id) return
+      const current = healthRef.current.models[key]
+      if (!force && checkFresh(current)) return
+      if (testingModelsRef.current.has(key)) return
+      testingModelsRef.current.add(key)
+      updateHealth((h) => ({ ...h, models: { ...h.models, [key]: { status: "testing" } } }))
+      try {
+        await api.testModel({ providerID, id })
+        updateHealth((h) => ({
+          ...h,
+          models: { ...h.models, [key]: { status: "ok", at: Date.now() } },
+        }))
+      } catch (e) {
+        updateHealth((h) => ({
+          ...h,
+          models: { ...h.models, [key]: { status: "fail", error: String(e), at: Date.now() } },
+        }))
+      } finally {
+        testingModelsRef.current.delete(key)
+      }
+    },
+    [updateHealth],
+  )
+
+  // Testa um modelo representativo (o mais barato com tools) de cada provedor com modelos no catálogo.
+  const checkProviders = useCallback(
+    async (allModels: ModelInfo[]) => {
+      const byProvider = groupModels(allModels)
+      const jobs: { provider: string; model: ModelInfo }[] = []
+      for (const [provider, list] of byProvider) {
+        const enabled = list.filter((m) => m.enabled !== false)
+        const withTools = enabled.filter((m) => m.capabilities?.tools)
+        const pool = withTools.length > 0 ? withTools : enabled.length > 0 ? enabled : list
+        const rep = [...pool].sort((a, b) => {
+          const ca = modelCostOf(a)
+          const cb = modelCostOf(b)
+          return ca.input + ca.output - (cb.input + cb.output)
+        })[0]
+        if (rep) jobs.push({ provider, model: rep })
+      }
+      if (jobs.length === 0) return
+      updateHealth((h) => {
+        const providers = { ...h.providers }
+        for (const job of jobs) {
+          providers[job.provider] = { status: "testing", model: modelKey(job.model) }
+        }
+        return { ...h, providers }
+      })
+      let index = 0
+      const worker = async () => {
+        while (index < jobs.length) {
+          const job = jobs[index++]
+          const key = modelKey(job.model)
+          let check: ModelCheck
+          try {
+            await api.testModel({ providerID: job.model.providerID, id: job.model.id })
+            check = { status: "ok", at: Date.now() }
+          } catch (e) {
+            check = { status: "fail", error: String(e), at: Date.now() }
+          }
+          updateHealth((h) => ({
+            ...h,
+            models: { ...h.models, [key]: check },
+            providers: { ...h.providers, [job.provider]: { ...check, model: key } },
+          }))
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(3, jobs.length) }, () => worker()))
+    },
+    [updateHealth],
+  )
 
   async function loadGit() {
     setGitLoading(true)
@@ -2202,6 +2507,7 @@ export default function App() {
 
   async function changeRoleModel(id: string, key: string) {
     setRoleNote("salvando…")
+    if (key) void checkModel(key)
     try {
       const r = await agentConfig.setModel(id, key)
       setRoleModels((prev) => ({ ...prev, [id]: r.model ?? "" }))
@@ -2411,6 +2717,7 @@ export default function App() {
     if (!found) return
     const next: ModelRef = { providerID: found.providerID, id: found.id }
     setModel(next)
+    void checkModel(key)
     setFallbackNote(null)
     localStorage.setItem(MODEL_STORAGE, key)
     if (sessionId) {
@@ -2610,10 +2917,10 @@ export default function App() {
               >
                 <option value="">(padrão do motor)</option>
                 {[...groups.entries()].map(([provider, list]) => (
-                  <optgroup key={provider} label={provider}>
+                  <optgroup key={provider} label={providerOptionLabel(provider, health)}>
                     {list.map((m) => (
-                      <option key={modelKey(m)} value={modelKey(m)}>
-                        {m.name || m.id}
+                      <option key={modelKey(m)} value={modelKey(m)} title={health.models[modelKey(m)]?.error}>
+                        {modelOptionLabel(m, health)}
                       </option>
                     ))}
                   </optgroup>
@@ -2674,12 +2981,18 @@ export default function App() {
               className="model-select"
               value={model ? modelKey(model) : ""}
               onChange={(e) => changeModel(e.target.value)}
+              title={
+                model
+                  ? health.models[modelKey(model)]?.error ??
+                    (health.models[modelKey(model)]?.status === "ok" ? "Modelo respondeu no teste" : undefined)
+                  : undefined
+              }
             >
               {[...groups.entries()].map(([provider, list]) => (
-                <optgroup key={provider} label={provider}>
+                <optgroup key={provider} label={providerOptionLabel(provider, health)}>
                   {list.map((m) => (
-                    <option key={modelKey(m)} value={modelKey(m)}>
-                      {m.name || m.id}
+                    <option key={modelKey(m)} value={modelKey(m)} title={health.models[modelKey(m)]?.error}>
+                      {modelOptionLabel(m, health)}
                     </option>
                   ))}
                 </optgroup>
@@ -3269,13 +3582,20 @@ export default function App() {
         ) : rightTab === "caps" ? (
           <CapabilitiesPane agents={agents} models={models} caps={caps} loading={capsLoading} />
         ) : rightTab === "agents" ? (
-          <AgentsPane models={models} onChanged={refreshAgentsAfterEdit} />
+          <AgentsPane
+            models={models}
+            onChanged={refreshAgentsAfterEdit}
+            health={health}
+            onCheckModel={checkModel}
+          />
         ) : rightTab === "providers" ? (
           <ProvidersPane
             integrations={integrations}
             models={models}
             loading={providersLoading}
             onRefresh={loadProviders}
+            health={health}
+            onTestProviders={() => checkProviders(models)}
           />
         ) : rightTab === "routing" ? (
           <RoutingPane
@@ -3285,6 +3605,8 @@ export default function App() {
             onChangeRoleModel={changeRoleModel}
             fallbacks={fallbacks}
             onChangeFallbacks={setFallbacks}
+            health={health}
+            onCheckModel={checkModel}
           />
         ) : rightTab === "git" ? (
           <div className="git-pane">

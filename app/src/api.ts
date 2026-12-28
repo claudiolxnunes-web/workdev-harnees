@@ -68,6 +68,17 @@ export type IntegrationMethod = {
   label?: string
   names?: string[]
   id?: string
+  form?: IntegrationFormField[]
+}
+export type IntegrationFormField = {
+  key: string
+  title?: string
+  description?: string
+  type?: string
+  placeholder?: string
+  required?: boolean
+  hidden?: boolean
+  options?: { value: string; label: string; description?: string }[]
 }
 export type IntegrationInfo = {
   id: string
@@ -136,11 +147,30 @@ export const api = {
   plugins: async () => (await request<{ data: PluginInfo[] }>(withDir("/api/plugin"))).data,
   mcp: async () => (await request<{ data: McpServer[] }>(withDir("/api/mcp"))).data,
   integrations: async () => (await request<{ data: IntegrationInfo[] }>(withDir("/api/integration"))).data,
-  connectIntegrationKey: (integrationID: string, key: string) =>
+  connectIntegrationKey: (integrationID: string, key: string, answer?: Record<string, string | number | boolean>) =>
     request<void>(withDir(`/api/integration/${encodeURIComponent(integrationID)}/connect/key`), {
       method: "POST",
-      body: JSON.stringify({ key }),
+      body: JSON.stringify(answer && Object.keys(answer).length > 0 ? { key, answer } : { key }),
     }),
+  // Testa um modelo de verdade com um "ping" mínimo pelo próprio motor.
+  testModel: async (model: ModelRef, timeoutMs = 30000) => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      return await request<{ data: { text: string } }>(withDir("/api/experimental/generate/text"), {
+        method: "POST",
+        body: JSON.stringify({ prompt: "ping", model: { providerID: model.providerID, id: model.id } }),
+        signal: controller.signal,
+      })
+    } catch (e) {
+      if ((e as { name?: string })?.name === "AbortError") {
+        throw new Error(`${Math.round(timeoutMs / 1000)}s sem resposta (tempo esgotado)`)
+      }
+      throw e
+    } finally {
+      clearTimeout(timer)
+    }
+  },
   disconnectCredential: (credentialID: string) =>
     request<void>(`/api/credential/${encodeURIComponent(credentialID)}`, { method: "DELETE" }),
   sessions: async () => (await request<{ data: SessionInfo[] }>(withDir("/api/session?limit=200"))).data,

@@ -2267,3 +2267,62 @@ pre {
 .bubble-file:hover {
   text-decoration: underline;
 }
+.provider-key-form {
+  flex-wrap: wrap;
+}
+.provider-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 100%;
+  font-size: 11px;
+  color: var(--muted);
+}
+.model-with-test {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.model-with-test select {
+  flex: 1;
+  min-width: 0;
+}
+.health-ok {
+  font-size: 11px;
+  color: var(--good);
+}
+.health-fail {
+  font-size: 11px;
+  color: var(--bad);
+}
+.health-testing {
+  font-size: 11px;
+  color: var(--warn);
+}
+.health-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+}
+.health-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+.health-row strong {
+  color: var(--text);
+}
+.health-model {
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-all;
+}
+.health-error {
+  font-size: 11px;
+  color: var(--bad);
+  word-break: break-word;
+}
