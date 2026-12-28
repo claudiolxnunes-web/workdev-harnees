@@ -81,6 +81,49 @@ function writeAgentModel(name: string, model: string) {
   return { ok: true, agent: name, model: model || null }
 }
 
+// ---------- Roteamento: cadeia de fallback por função (config do harness, ignorada pelo git) ----------
+const ROUTING_FILE = resolve(HARNESS_DIR, ".home", "roteamento.json")
+
+type Routing = { fallbacks: Record<string, string[]> }
+
+function readRouting(): Routing {
+  try {
+    const raw = JSON.parse(readFileSync(ROUTING_FILE, "utf8")) as { fallbacks?: Record<string, unknown> }
+    const fallbacks: Record<string, string[]> = {}
+    for (const [name, list] of Object.entries(raw.fallbacks ?? {})) {
+      if (!AGENT_NAME.test(name) || !Array.isArray(list)) continue
+      const clean = list.filter((x): x is string => typeof x === "string" && MODEL_REF.test(x)).slice(0, 5)
+      if (clean.length) fallbacks[name] = clean
+    }
+    return { fallbacks }
+  } catch {
+    return { fallbacks: {} }
+  }
+}
+
+function writeRouting(raw: unknown): Routing {
+  const body = (raw ?? {}) as { fallbacks?: unknown }
+  if (!body.fallbacks || typeof body.fallbacks !== "object" || Array.isArray(body.fallbacks)) {
+    throw new Error('Informe { fallbacks: { agente: ["provedor/modelo", ...] } }.')
+  }
+  const fallbacks: Record<string, string[]> = {}
+  for (const [name, list] of Object.entries(body.fallbacks as Record<string, unknown>)) {
+    if (!AGENT_NAME.test(name)) throw new Error(`Agente inválido: ${name}`)
+    if (!Array.isArray(list)) throw new Error(`Fallbacks de ${name} devem ser uma lista.`)
+    if (list.length > 5) throw new Error(`Máximo de 5 fallbacks por agente (${name}).`)
+    const clean: string[] = []
+    for (const item of list) {
+      if (typeof item !== "string" || !MODEL_REF.test(item)) {
+        throw new Error(`Modelo inválido em ${name}: ${String(item)}`)
+      }
+      if (!clean.includes(item)) clean.push(item)
+    }
+    if (clean.length) fallbacks[name] = clean
+  }
+  writeFileSync(ROUTING_FILE, `${JSON.stringify({ fallbacks }, null, 2)}\n`, "utf8")
+  return { fallbacks }
+}
+
 // ---------- Configuração completa dos agentes (prompt, descrição, modo, modelo e permissões) ----------
 const AGENT_MODES = new Set(["primary", "subagent", "all"])
 const PERMISSION_EFFECTS = new Set(["allow", "ask", "deny"])
@@ -1092,6 +1135,18 @@ const server = Bun.serve({
           const body = (await req.json().catch(() => ({}))) as { agent?: string; model?: string }
           if (typeof body.model !== "string") return json({ error: "Informe { agent, model } (string vazia = padrão)." }, 400)
           return json(writeAgentModel(body.agent || "revisor", body.model))
+        }
+        return json({ error: "Método não permitido." }, 405)
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/routing") {
+      try {
+        if (req.method === "GET") return json(readRouting())
+        if (req.method === "POST") {
+          const body = await req.json().catch(() => ({}))
+          return json({ ok: true, ...writeRouting(body) })
         }
         return json({ error: "Método não permitido." }, 405)
       } catch (e) {

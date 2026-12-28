@@ -14,9 +14,15 @@ export type ModelInfo = {
   providerID: string
   id: string
   name?: string
-  capabilities?: { tools?: boolean }
-  limit?: { context?: number }
+  family?: string
+  capabilities?: { tools?: boolean; input?: string[]; output?: string[] }
+  limit?: { context?: number; input?: number; output?: number }
+  cost?: { input: number; output: number; cache?: { read?: number; write?: number } }[]
+  enabled?: boolean
+  status?: string
 }
+
+export type RoutingConfig = { fallbacks: Record<string, string[]> }
 
 export type SessionInfo = {
   id: string
@@ -219,6 +225,15 @@ export const agentConfig = {
     request<{ ok: boolean; agent: AgentConfigFile }>("/preview/agent", {
       method: "POST",
       body: JSON.stringify(agent),
+    }),
+}
+
+export const routing = {
+  get: () => request<RoutingConfig>("/preview/routing"),
+  save: (fallbacks: Record<string, string[]>) =>
+    request<RoutingConfig & { ok?: boolean }>("/preview/routing", {
+      method: "POST",
+      body: JSON.stringify({ fallbacks }),
     }),
 }
 

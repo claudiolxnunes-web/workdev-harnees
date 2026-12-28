@@ -608,18 +608,18 @@ pre {
 /* ---------- Tarefas ---------- */
 .preview-title.tabs {
   display: flex;
-  gap: 8px;
+  gap: 6px;
 }
 
 .tab {
   font: inherit;
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--muted);
   background: transparent;
   border: 1px solid transparent;
   border-radius: 10px;
-  padding: 9px 14px;
+  padding: 8px 9px;
   cursor: pointer;
   transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
@@ -1966,4 +1966,205 @@ pre {
 .agent-perm-effect {
   padding-left: 6px;
   padding-right: 6px;
+}
+
+/* ---------- Roteamento: gasto por tarefa, fallback e catálogo ---------- */
+.fallback-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #ffd9a0;
+  background: #2a2115;
+  border-bottom: 1px solid #5a452a;
+  padding: 7px 12px;
+}
+.fallback-bar button {
+  background: none;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 4px;
+}
+.route-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.route-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 96px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.route-metric strong {
+  font-size: 14px;
+  color: var(--text);
+}
+.route-metric span {
+  font-size: 10px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.route-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.route-task {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 12px;
+}
+.route-task-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.route-task-meta {
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.route-task-cost {
+  font-size: 12px;
+  color: var(--good);
+  white-space: nowrap;
+}
+.route-role-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.route-role-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.route-role-agent {
+  font-size: 10px;
+  color: var(--muted);
+  font-family: ui-monospace, monospace;
+}
+.route-role-cost {
+  font-size: 11px;
+  color: var(--muted);
+  margin-left: auto;
+}
+.route-chain {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.route-chain .model-select,
+.route-role-row > .model-select {
+  width: 100%;
+  min-width: 0;
+}
+.route-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.route-ok {
+  font-size: 11px;
+  color: var(--good);
+}
+.route-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.route-controls .provider-search {
+  flex: 1;
+  min-width: 160px;
+}
+.route-check {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.route-table-wrap {
+  max-height: 340px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.route-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+.route-table th {
+  position: sticky;
+  top: 0;
+  background: var(--panel-2);
+  color: var(--muted);
+  text-align: left;
+  font-weight: 600;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+.route-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.route-table tr:last-child td {
+  border-bottom: none;
+}
+.route-table tr.free td {
+  color: var(--muted);
+}
+.route-provider {
+  color: var(--muted);
+  font-family: ui-monospace, monospace;
+  font-size: 10px;
+}
+.route-tag {
+  display: inline-block;
+  font-size: 9px;
+  line-height: 1.4;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--muted);
+  margin-right: 4px;
+  white-space: nowrap;
+}
+.route-tag.good {
+  border-color: #2f5c3a;
+  color: #a8e6b0;
+  background: #14261b;
 }

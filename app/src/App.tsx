@@ -6,6 +6,7 @@ import {
   git,
   preview,
   projects,
+  routing,
   setDirectory,
   WORKSPACE,
   type AgentConfigFile,
@@ -90,6 +91,38 @@ function groupModels(models: ModelInfo[]): Map<string, ModelInfo[]> {
     groups.set(m.providerID, list)
   }
   return groups
+}
+
+function modelCostOf(m: ModelInfo | undefined): { input: number; output: number } {
+  const c = m?.cost?.[0]
+  return { input: c?.input ?? 0, output: c?.output ?? 0 }
+}
+
+function isFreeModel(m: ModelInfo): boolean {
+  const c = modelCostOf(m)
+  return c.input === 0 && c.output === 0
+}
+
+function fmtPrice(n: number): string {
+  if (n === 0) return "0"
+  return n < 0.01 ? n.toFixed(4) : String(Number(n.toFixed(4)))
+}
+
+function fmtContext(n: number | undefined): string {
+  if (!n) return "—"
+  if (n >= 1_000_000) return `${(n / 1_000_000).toLocaleString("pt-BR", { maximumFractionDigits: 1 })}M`
+  if (n >= 1000) return `${Math.round(n / 1000)}K`
+  return String(n)
+}
+
+function fmtMoney(n: number): string {
+  if (!n) return "US$ 0"
+  return `US$ ${n < 1 ? n.toFixed(4) : n.toFixed(2)}`
+}
+
+function agentRoleLabel(id: string | undefined): string {
+  if (!id) return "—"
+  return ROLE_AGENTS.find((r) => r.id === id)?.label ?? id
 }
 
 function shortValue(value: any, max = 90): string {
@@ -977,6 +1010,346 @@ function AgentsPane({
   )
 }
 
+function RoutingPane({
+  models,
+  sessions,
+  roleModels,
+  onChangeRoleModel,
+  fallbacks,
+  onChangeFallbacks,
+}: {
+  models: ModelInfo[]
+  sessions: SessionInfo[]
+  roleModels: Record<string, string>
+  onChangeRoleModel: (agent: string, model: string) => void
+  fallbacks: Record<string, string[]>
+  onChangeFallbacks: (next: Record<string, string[]>) => void
+}) {
+  const draftFrom = (source: Record<string, string[]>) =>
+    Object.fromEntries(
+      ROLE_AGENTS.map(({ id }) => [
+        id,
+        [source[id]?.[0] ?? "", source[id]?.[1] ?? "", source[id]?.[2] ?? ""],
+      ]),
+    ) as Record<string, string[]>
+  const [draft, setDraft] = useState<Record<string, string[]>>(() => draftFrom(fallbacks))
+  useEffect(() => {
+    setDraft(draftFrom(fallbacks))
+  }, [fallbacks])
+  const [savingFallback, setSavingFallback] = useState(false)
+  const [fallbackNote, setFallbackNote] = useState("")
+  const [search, setSearch] = useState("")
+  const [onlyTools, setOnlyTools] = useState(true)
+  const [freeOnly, setFreeOnly] = useState(false)
+  const [limit, setLimit] = useState(40)
+
+  const groups = useMemo(() => groupModels(models), [models])
+  const byKey = useMemo(() => new Map(models.map((m) => [modelKey(m), m])), [models])
+
+  const spend = useMemo(() => {
+    const byAgent = new Map<string, number>()
+    let total = 0
+    for (const s of sessions) {
+      const c = typeof s.cost === "number" ? s.cost : 0
+      total += c
+      const a = s.agent || "outros"
+      byAgent.set(a, (byAgent.get(a) ?? 0) + c)
+    }
+    const children = new Map<string, SessionInfo[]>()
+    for (const s of sessions) {
+      if (!s.parentID) continue
+      const arr = children.get(s.parentID) ?? []
+      arr.push(s)
+      children.set(s.parentID, arr)
+    }
+    const subtree = (s: SessionInfo, seen: Set<string>): { cost: number; runs: number } => {
+      if (seen.has(s.id)) return { cost: 0, runs: 0 }
+      seen.add(s.id)
+      let cost = typeof s.cost === "number" ? s.cost : 0
+      let runs = 1
+      for (const c of children.get(s.id) ?? []) {
+        const r = subtree(c, seen)
+        cost += r.cost
+        runs += r.runs
+      }
+      return { cost, runs }
+    }
+    const roots = sessions
+      .filter((s) => !s.parentID)
+      .map((s) => ({ session: s, ...subtree(s, new Set()) }))
+      .filter((r) => r.cost > 0 || r.runs > 1)
+      .sort((a, b) => b.cost - a.cost)
+    return { total, byAgent, roots }
+  }, [sessions])
+
+  const catalog = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return models
+      .filter((m) => m.enabled !== false)
+      .filter((m) => (onlyTools ? m.capabilities?.tools === true : true))
+      .filter((m) => (freeOnly ? isFreeModel(m) : true))
+      .filter(
+        (m) => !q || `${m.providerID}/${m.id} ${m.name ?? ""} ${m.family ?? ""}`.toLowerCase().includes(q),
+      )
+      .sort((a, b) => {
+        const ca = modelCostOf(a)
+        const cb = modelCostOf(b)
+        const pa = ca.input + ca.output
+        const pb = cb.input + cb.output
+        if (pa !== pb) return pa - pb
+        return `${a.providerID}/${a.id}`.localeCompare(`${b.providerID}/${b.id}`)
+      })
+  }, [models, search, onlyTools, freeOnly])
+
+  const setSlot = (role: string, index: number, value: string) => {
+    setFallbackNote("")
+    setDraft((prev) => {
+      const arr = [prev[role]?.[0] ?? "", prev[role]?.[1] ?? "", prev[role]?.[2] ?? ""]
+      arr[index] = value
+      return { ...prev, [role]: arr }
+    })
+  }
+
+  async function saveFallbacks() {
+    setSavingFallback(true)
+    setFallbackNote("")
+    try {
+      const clean: Record<string, string[]> = {}
+      for (const { id } of ROLE_AGENTS) {
+        const primary = roleModels[id] ?? ""
+        const seen = new Set<string>()
+        const chain: string[] = []
+        for (const item of draft[id] ?? []) {
+          const key = item.trim()
+          if (!key || key === primary || seen.has(key)) continue
+          seen.add(key)
+          chain.push(key)
+        }
+        if (chain.length) clean[id] = chain
+      }
+      const r = await routing.save(clean)
+      onChangeFallbacks(r.fallbacks ?? clean)
+      setFallbackNote("salvo ✓")
+    } catch (e) {
+      setFallbackNote(String(e))
+    } finally {
+      setSavingFallback(false)
+    }
+  }
+
+  const modelOptions = (
+    value: string,
+    onChange: (key: string) => void,
+    placeholder: string,
+    label: string,
+    key?: string,
+  ) => (
+    <select
+      key={key}
+      className="model-select"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      aria-label={label}
+    >
+      <option value="">{placeholder}</option>
+      {[...groups.entries()].map(([provider, list]) => (
+        <optgroup key={provider} label={provider}>
+          {list.map((m) => (
+            <option key={modelKey(m)} value={modelKey(m)}>
+              {m.name || m.id}
+            </option>
+          ))}
+        </optgroup>
+      ))}
+    </select>
+  )
+
+  const roleCards = ROLE_AGENTS.map(({ id, label }) => ({
+    id,
+    label,
+    cost: spend.byAgent.get(id) ?? 0,
+  })).filter((r) => r.cost > 0)
+  const outrosCost = [...spend.byAgent.entries()]
+    .filter(([id]) => !ROLE_AGENTS.some((r) => r.id === id))
+    .reduce((sum, [, cost]) => sum + cost, 0)
+
+  return (
+    <div className="caps-pane">
+      <div className="caps-section">
+        <h3>Gasto por tarefa</h3>
+        <div className="route-metrics">
+          <div className="route-metric">
+            <strong>{fmtMoney(spend.total)}</strong>
+            <span>total registrado</span>
+          </div>
+          {roleCards.map(({ id, label, cost }) => (
+            <div key={id} className="route-metric">
+              <strong>{fmtMoney(cost)}</strong>
+              <span>{label}</span>
+            </div>
+          ))}
+          {outrosCost > 0 && (
+            <div className="route-metric">
+              <strong>{fmtMoney(outrosCost)}</strong>
+              <span>outros agentes</span>
+            </div>
+          )}
+        </div>
+        {spend.roots.length === 0 ? (
+          <p className="caps-hint">Nenhuma tarefa com custo registrado ainda.</p>
+        ) : (
+          <div className="route-list">
+            {spend.roots.slice(0, 12).map(({ session, cost, runs }) => (
+              <div key={session.id} className="route-task">
+                <span className="route-task-title">{shortValue(session.title || "(sem título)", 72)}</span>
+                <span className="route-task-meta">
+                  {agentRoleLabel(session.agent)} · {runs} execução(ões)
+                </span>
+                <strong className="route-task-cost">{fmtMoney(cost)}</strong>
+              </div>
+            ))}
+          </div>
+        )}
+        <p className="caps-hint">
+          Custo vem do próprio motor (US$ por sessão); a tarefa soma a sessão principal e os subagentes dela.
+        </p>
+      </div>
+
+      <div className="caps-section">
+        <h3>Modelo por função (custo × capacidade)</h3>
+        <div className="route-list">
+          {ROLE_AGENTS.map(({ id, label }) => {
+            const current = roleModels[id] ?? ""
+            const info = current ? byKey.get(current) : undefined
+            return (
+              <div key={id} className="route-role-row">
+                <div className="route-role-head">
+                  <strong>{label}</strong>
+                  <span className="route-role-agent">agents/{id}.md</span>
+                  <span className="route-role-cost">
+                    {current
+                      ? info
+                        ? `${isFreeModel(info) ? "grátis" : `US$ ${fmtPrice(modelCostOf(info).input)} / ${fmtPrice(modelCostOf(info).output)} por 1M`} · contexto ${fmtContext(info.limit?.context)} · ${info.capabilities?.tools ? "tools" : "sem tools"}`
+                        : `${current} (não está no catálogo agora)`
+                      : "usa o padrão do motor"}
+                  </span>
+                </div>
+                {modelOptions(current, (key) => onChangeRoleModel(id, key), "(padrão do motor)", `Modelo de ${label}`)}
+              </div>
+            )
+          })}
+        </div>
+        <p className="caps-hint">
+          A escolha é gravada no frontmatter de cada agente e o motor recarrega na hora; vale para as próximas
+          execuções e subagentes.
+        </p>
+      </div>
+
+      <div className="caps-section">
+        <h3>Fallback automático</h3>
+        <p className="caps-hint">
+          Se uma execução no chat falhar com erro de modelo/provedor, o app troca para o próximo da lista e reenvia a
+          última mensagem. Vale para a execução principal da função; em subagentes, o orquestrador recebe o erro e
+          pode chamar de novo. O modelo atual é pulado.
+        </p>
+        <div className="route-list">
+          {ROLE_AGENTS.map(({ id, label }) => (
+            <div key={id} className="route-role-row">
+              <div className="route-role-head">
+                <strong>{label}</strong>
+                <span className="route-role-agent">atual: {roleModels[id] || "padrão do motor"}</span>
+              </div>
+              <div className="route-chain">
+                {[0, 1, 2].map((i) =>
+                  modelOptions(
+                    draft[id]?.[i] ?? "",
+                    (key) => setSlot(id, i, key),
+                    i === 0 ? "1º fallback (nenhum)" : `${i + 1}º fallback (nenhum)`,
+                    `Fallback ${i + 1} de ${label}`,
+                    String(i),
+                  ),
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="route-actions">
+          <button className="btn primary small" onClick={saveFallbacks} disabled={savingFallback}>
+            {savingFallback ? "Salvando…" : "Salvar fallback"}
+          </button>
+          {fallbackNote && (
+            <span className={fallbackNote === "salvo ✓" ? "route-ok" : "preview-error"}>{fallbackNote}</span>
+          )}
+        </div>
+      </div>
+
+      <div className="caps-section">
+        <h3>Catálogo de modelos por custo e capacidade</h3>
+        <div className="route-controls">
+          <input
+            className="provider-search"
+            placeholder="Buscar modelo (ex.: deepseek, qwen, free…)"
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value)
+              setLimit(40)
+            }}
+          />
+          <label className="route-check">
+            <input type="checkbox" checked={onlyTools} onChange={(e) => setOnlyTools(e.target.checked)} /> só com
+            ferramentas
+          </label>
+          <label className="route-check">
+            <input type="checkbox" checked={freeOnly} onChange={(e) => setFreeOnly(e.target.checked)} /> só grátis
+          </label>
+          <span className="caps-hint">{catalog.length} modelo(s)</span>
+        </div>
+        <div className="route-table-wrap">
+          <table className="route-table">
+            <thead>
+              <tr>
+                <th>Modelo</th>
+                <th title="US$ por 1 milhão de tokens de entrada">Entrada /1M</th>
+                <th title="US$ por 1 milhão de tokens de saída">Saída /1M</th>
+                <th>Contexto</th>
+                <th>Recursos</th>
+              </tr>
+            </thead>
+            <tbody>
+              {catalog.slice(0, limit).map((m) => {
+                const c = modelCostOf(m)
+                const free = isFreeModel(m)
+                return (
+                  <tr key={modelKey(m)} className={free ? "free" : ""}>
+                    <td>
+                      <span className="route-provider">{m.providerID}</span>/{m.name || m.id}
+                    </td>
+                    <td>{free ? "grátis" : fmtPrice(c.input)}</td>
+                    <td>{free ? "grátis" : fmtPrice(c.output)}</td>
+                    <td>{fmtContext(m.limit?.context)}</td>
+                    <td>
+                      {m.capabilities?.tools && <span className="route-tag good">tools</span>}
+                      {m.capabilities?.input?.includes("image") && <span className="route-tag">imagem</span>}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+        {catalog.length > limit && (
+          <button className="btn small provider-more" onClick={() => setLimit((n) => n + 60)}>
+            Mostrar mais ({catalog.length - limit} restantes)
+          </button>
+        )}
+        <p className="caps-hint">
+          Preços em US$ por 1 milhão de tokens, como reportados pelo motor; modelos sem preço aparecem como grátis.
+        </p>
+      </div>
+    </div>
+  )
+}
+
 type Verdict = "APROVADO" | "REPROVADO"
 
 function outcomeOf(s: SessionInfo, running: boolean, verdict?: Verdict) {
@@ -1178,7 +1551,7 @@ export default function App() {
   const [showLogs, setShowLogs] = useState(false)
   const [active, setActive] = useState<Record<string, { type: string }>>({})
   const [rightTab, setRightTab] = useState<
-    "preview" | "tasks" | "code" | "caps" | "agents" | "providers" | "git" | "memory"
+    "preview" | "tasks" | "code" | "caps" | "agents" | "providers" | "routing" | "git" | "memory"
   >("preview")
 
   const [projectDir, setProjectDir] = useState<string>(() => localStorage.getItem(PROJECT_STORAGE) || WORKSPACE)
@@ -1196,6 +1569,8 @@ export default function App() {
   const [agent, setAgent] = useState<string>(() => localStorage.getItem(AGENT_STORAGE) || "orquestrador")
   const [roleModels, setRoleModels] = useState<Record<string, string>>({})
   const [roleNote, setRoleNote] = useState("")
+  const [fallbacks, setFallbacks] = useState<Record<string, string[]>>({})
+  const [fallbackNote, setFallbackNote] = useState<string | null>(null)
   const [live, setLive] = useState<LiveBlock | null>(null)
   const [activity, setActivity] = useState("")
   const [inspectOn, setInspectOn] = useState(false)
@@ -1221,6 +1596,17 @@ export default function App() {
 
   const sessionRef = useRef<string | null>(null)
   sessionRef.current = sessionId
+  const agentRef = useRef(agent)
+  agentRef.current = agent
+  const modelRef = useRef<ModelRef | null>(model)
+  modelRef.current = model
+  const messagesRef = useRef<any[]>(messages)
+  messagesRef.current = messages
+  const fallbacksRef = useRef<Record<string, string[]>>(fallbacks)
+  fallbacksRef.current = fallbacks
+  const sentTextRef = useRef<Record<string, string>>({})
+  const fallbackAttemptRef = useRef<Record<string, number>>({})
+  const fallbackBusyRef = useRef<Set<string>>(new Set())
   const bottomRef = useRef<HTMLDivElement | null>(null)
   const refreshTimer = useRef<number | null>(null)
   const previewRef = useRef<HTMLIFrameElement | null>(null)
@@ -1278,6 +1664,12 @@ export default function App() {
     } finally {
       setProvidersLoading(false)
     }
+  }, [])
+  const loadRouting = useCallback(async () => {
+    try {
+      const r = await routing.get()
+      setFallbacks(r.fallbacks ?? {})
+    } catch {}
   }, [])
 
   async function loadGit() {
@@ -1393,6 +1785,8 @@ export default function App() {
     setRunning(false)
     setLive(null)
     setActivity("")
+    setFallbackNote(null)
+    fallbackAttemptRef.current[created.id] = 0
     refreshSessions()
     return created
   }
@@ -1487,6 +1881,49 @@ export default function App() {
     }, 250)
   }, [])
 
+  // Fallback automático: se a execução falhar (erro de modelo/provedor), troca o modelo da sessão e reenvia a última mensagem.
+  async function tryFallback(sid: string, err?: { type?: string; message?: string }) {
+    if (fallbackBusyRef.current.has(sid)) return
+    const chain = (fallbacksRef.current[agentRef.current] ?? []).filter(Boolean)
+    if (chain.length === 0) return
+    const currentKey = modelRef.current ? modelKey(modelRef.current) : ""
+    const curIdx = chain.indexOf(currentKey)
+    const start = curIdx >= 0 ? curIdx + 1 : fallbackAttemptRef.current[sid] ?? 0
+    const nextKey = chain.slice(start).find((k) => k !== currentKey)
+    if (!nextKey) return
+    const lastUser = [...messagesRef.current].reverse().find((m: any) => m.type === "user")
+    const text =
+      sentTextRef.current[sid] ?? (typeof lastUser?.text === "string" ? lastUser.text.trim() : "")
+    if (!text) return
+    const slash = nextKey.indexOf("/")
+    const next: ModelRef = { providerID: nextKey.slice(0, slash), id: nextKey.slice(slash + 1) }
+    fallbackBusyRef.current.add(sid)
+    fallbackAttemptRef.current[sid] = chain.indexOf(nextKey) + 1
+    try {
+      await api.setModel(sid, next)
+      if (sessionRef.current === sid) setModel(next)
+      const reason = shortValue(err?.message || err?.type || "erro", 100)
+      setFallbackNote(`⚠ ${currentKey || "modelo atual"} falhou (${reason}) — tentando com ${nextKey}.`)
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await api.prompt(sid, text)
+          break
+        } catch (e) {
+          if (attempt >= 2) throw e
+          await new Promise((r) => setTimeout(r, 400))
+        }
+      }
+      if (sessionRef.current === sid) {
+        setRunning(true)
+        scheduleRefresh()
+      }
+    } catch (e) {
+      setFallbackNote(`Fallback para ${nextKey} não iniciou: ${String(e).slice(0, 200)}`)
+    } finally {
+      fallbackBusyRef.current.delete(sid)
+    }
+  }
+
   // SSE global do opencode.
   useEffect(() => {
     const es = new EventSource("/api/event")
@@ -1558,6 +1995,9 @@ export default function App() {
           setActivity("trabalhando…")
         }
         scheduleRefresh()
+        if (ev.type === "session.execution.failed") {
+          void tryFallback(sid, ev.data?.error)
+        }
         return
       }
       if (!sid || sid !== current) return
@@ -1701,6 +2141,11 @@ export default function App() {
     ).then((entries) => setRoleModels(Object.fromEntries(entries)))
   }, [])
 
+  // Cadeia de fallback por função (config local do harness).
+  useEffect(() => {
+    loadRouting()
+  }, [loadRouting])
+
   async function changeRoleModel(id: string, key: string) {
     setRoleNote("salvando…")
     try {
@@ -1810,6 +2255,9 @@ export default function App() {
     setSelectedEl(null)
     setInspectOn(false)
     setError(null)
+    setFallbackNote(null)
+    fallbackAttemptRef.current[sid] = 0
+    sentTextRef.current[sid] = text
     try {
       await git.checkpoint(projectDir, `antes: ${shortValue(text, 70)}`).catch(() => null)
       await api.prompt(sid, text)
@@ -1856,8 +2304,10 @@ export default function App() {
     if (!found) return
     const next: ModelRef = { providerID: found.providerID, id: found.id }
     setModel(next)
+    setFallbackNote(null)
     localStorage.setItem(MODEL_STORAGE, key)
     if (sessionId) {
+      fallbackAttemptRef.current[sessionId] = 0
       try {
         await api.setModel(sessionId, next)
       } catch (e) {
@@ -1878,8 +2328,10 @@ export default function App() {
 
   async function changeAgent(next: string) {
     setAgent(next)
+    setFallbackNote(null)
     localStorage.setItem(AGENT_STORAGE, next)
     if (sessionId) {
+      fallbackAttemptRef.current[sessionId] = 0
       try {
         await api.switchAgent(sessionId, next)
       } catch (e) {
@@ -2167,6 +2619,12 @@ export default function App() {
             <button onClick={() => setError(null)}>×</button>
           </div>
         )}
+        {fallbackNote && (
+          <div className="fallback-bar">
+            <span>{fallbackNote}</span>
+            <button onClick={() => setFallbackNote(null)}>×</button>
+          </div>
+        )}
 
         <div className="messages">
           {visibleMessages.length === 0 && (
@@ -2373,6 +2831,16 @@ export default function App() {
               Provedores
             </button>
             <button
+              className={`tab ${rightTab === "routing" ? "active" : ""}`}
+              onClick={() => {
+                setRightTab("routing")
+                loadProviders()
+                loadRouting()
+              }}
+            >
+              Roteamento
+            </button>
+            <button
               className={`tab ${rightTab === "git" ? "active" : ""}`}
               onClick={() => {
                 setRightTab("git")
@@ -2445,6 +2913,19 @@ export default function App() {
           ) : rightTab === "providers" ? (
             <div className="preview-actions">
               <button className="btn small" onClick={() => loadProviders()} disabled={providersLoading}>
+                {providersLoading ? "Carregando…" : "Atualizar"}
+              </button>
+            </div>
+          ) : rightTab === "routing" ? (
+            <div className="preview-actions">
+              <button
+                className="btn small"
+                onClick={() => {
+                  loadProviders()
+                  loadRouting()
+                }}
+                disabled={providersLoading}
+              >
                 {providersLoading ? "Carregando…" : "Atualizar"}
               </button>
             </div>
@@ -2574,6 +3055,15 @@ export default function App() {
             models={models}
             loading={providersLoading}
             onRefresh={loadProviders}
+          />
+        ) : rightTab === "routing" ? (
+          <RoutingPane
+            models={models}
+            sessions={sessions}
+            roleModels={roleModels}
+            onChangeRoleModel={changeRoleModel}
+            fallbacks={fallbacks}
+            onChangeFallbacks={setFallbacks}
           />
         ) : rightTab === "git" ? (
           <div className="git-pane">
