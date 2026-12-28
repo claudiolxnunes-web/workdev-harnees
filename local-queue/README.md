@@ -19,7 +19,7 @@ Exemplo de `.home/local-models.json` (veja `local-models.example.json`):
     "qwen3-vl": {
       "gguf": "/caminho/qwen3-vl.gguf",
       "mmproj": "/caminho/mmproj.gguf",
-      "ctx": 16384,
+      "ctx": 40960,
       "ngl": 99,
       "port": 8800,
       "tools": true,
@@ -28,6 +28,11 @@ Exemplo de `.home/local-models.json` (veja `local-models.example.json`):
   }
 }
 ```
+
+**Contexto (ctx):** ao usar o modelo pelo chat do Harness, o prompt base (instruções do agente + catálogo de
+skills + ferramentas dos MCPs) passa de ~30 mil tokens. Defina `"ctx": 40960` (ou mais) nos perfis que vão
+conversar pelo chat; com `ctx` menor o llama-server recusa a requisição com
+`exceeds the available context size`. Modelos só para chamadas curtas (teste/batch) podem ficar com `ctx` menor.
 
 Caminhos relativos de `gguf`/`mmproj` são resolvidos a partir da pasta do Harness. O alias também aceita
 `"name"`, `"family"`, `"extraArgs"` (array), `"startupTimeoutMs"`. As flags padrão passadas ao llama-server:
