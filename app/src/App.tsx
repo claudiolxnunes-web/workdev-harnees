@@ -19,6 +19,7 @@ import {
   type GitCommit,
   type GitStatus,
   type IntegrationInfo,
+  type LocalQueueStatus,
   type McpServer,
   type ModelInfo,
   type ModelRef,
@@ -191,6 +192,12 @@ function fmtContext(n: number | undefined): string {
 function fmtMoney(n: number): string {
   if (!n) return "US$ 0"
   return `US$ ${n < 1 ? n.toFixed(4) : n.toFixed(2)}`
+}
+
+function fmtDuration(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000))
+  if (s < 60) return `${s}s`
+  return `${Math.floor(s / 60)}min ${s % 60}s`
 }
 
 function attachmentKind(mime: string): AttachmentKind {
@@ -1613,6 +1620,257 @@ function RoutingPane({
   )
 }
 
+const LOCAL_JOB_LABEL: Record<string, string> = {
+  done: "concluído",
+  error: "erro",
+  cancelled: "cancelado",
+}
+
+function LocalPane({
+  models,
+  health,
+  onCheckModel,
+}: {
+  models: ModelInfo[]
+  health: HealthState
+  onCheckModel: (key: string, force?: boolean) => void
+}) {
+  const [status, setStatus] = useState<LocalQueueStatus | null>(null)
+  const [queueError, setQueueError] = useState<string | null>(null)
+  const [note, setNote] = useState("")
+  const [clearing, setClearing] = useState(false)
+
+  const load = useCallback(async () => {
+    try {
+      setStatus(await preview.queue())
+      setQueueError(null)
+    } catch (e) {
+      setQueueError(e instanceof Error ? e.message : String(e))
+    }
+  }, [])
+
+  useEffect(() => {
+    let alive = true
+    const tick = () => {
+      if (alive) void load()
+    }
+    tick()
+    const timer = setInterval(tick, 2000)
+    return () => {
+      alive = false
+      clearInterval(timer)
+    }
+  }, [load])
+
+  const localModels = useMemo(
+    () =>
+      models
+        .filter((m) => m.providerID === "ollama")
+        .sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id)),
+    [models],
+  )
+
+  const clearQueue = async () => {
+    setClearing(true)
+    setNote("")
+    try {
+      const r = await preview.clearQueue()
+      setNote(r.cleared ? `fila limpa (${r.cleared})` : "fila já estava vazia")
+      await load()
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e))
+    } finally {
+      setClearing(false)
+    }
+  }
+
+  const active = status?.active ?? null
+  const llamaHasGpu = !!status?.llamaDevices && /CUDA|ROCm|Vulkan|Metal/i.test(status.llamaDevices)
+
+  return (
+    <div className="caps-pane">
+      {queueError && <div className="preview-error">Fila local fora do ar: {queueError}</div>}
+      {!status && !queueError && <p className="caps-hint">Carregando a fila local (127.0.0.1:8791)…</p>}
+      {status && (
+        <div className="caps-section">
+          <h3>Fila da GPU</h3>
+          <div className="route-metrics">
+            <div className="route-metric">
+              <strong>{active ? active.model : "ociosa"}</strong>
+              <span>{active ? `em execução · ${fmtDuration(active.elapsedMs)}` : "em execução"}</span>
+            </div>
+            <div className="route-metric">
+              <strong>{status.pending.length}</strong>
+              <span>na fila</span>
+            </div>
+            <div className="route-metric">
+              <strong>{status.history.length}</strong>
+              <span>no histórico</span>
+            </div>
+            <div className="route-metric">
+              <strong>{status.loadedOllama.length}</strong>
+              <span>carregados no Ollama</span>
+            </div>
+          </div>
+          {status.gpu?.map((g) => (
+            <div key={g.index} className="local-gpu-row">
+              <span className="local-gpu-name">GPU {g.index} · {g.name}</span>
+              <span className="local-gpu-nums">
+                {(g.usedMiB / 1024).toFixed(1)} / {(g.totalMiB / 1024).toFixed(1)} GB
+              </span>
+              <div className="local-gpu-bar">
+                <span style={{ width: `${Math.min(100, Math.round((g.usedMiB / Math.max(1, g.totalMiB)) * 100))}%` }} />
+              </div>
+            </div>
+          ))}
+          {status.gpu === null && (
+            <p className="caps-hint">
+              GPU não visível para a fila — se os serviços subiram dentro do sandbox, o Ollama roda em CPU.
+            </p>
+          )}
+          {!llamaHasGpu && (
+            <p className="caps-hint">
+              llama-server sem backend GPU detectado (roda em CPU) — compile o llama.cpp com CUDA para usar a
+              placa.
+            </p>
+          )}
+          <div className="route-list local-jobs">
+            {active && (
+              <div className="local-job running">
+                <span className="route-tag good">rodando</span>
+                <strong>{active.model}</strong>
+                <span className="route-role-cost">{active.kind} · {fmtDuration(active.elapsedMs)}</span>
+                <span className="route-role-agent">{shortValue(active.path, 60)}</span>
+              </div>
+            )}
+            {status.pending.map((j, i) => (
+              <div key={j.id} className="local-job">
+                <span className="route-tag">fila #{i + 1}</span>
+                <strong>{j.model}</strong>
+                <span className="route-role-cost">{j.kind}</span>
+                <span className="route-role-agent">{shortValue(j.path, 60)}</span>
+              </div>
+            ))}
+            {status.history.slice(0, 10).map((j) => (
+              <div key={j.id} className={`local-job ${j.status === "error" ? "error" : ""}`}>
+                <span className="route-tag">{LOCAL_JOB_LABEL[j.status] ?? j.status}</span>
+                <strong>{j.model}</strong>
+                <span className="route-role-cost">{fmtDuration(j.elapsedMs)}</span>
+                {j.error && <span className="preview-error">{shortValue(j.error, 90)}</span>}
+              </div>
+            ))}
+          </div>
+          {!active && status.pending.length === 0 && status.history.length === 0 && (
+            <p className="caps-hint">
+              Nenhum job ainda. Toda chamada a modelo local pelo Harness passa por esta fila.
+            </p>
+          )}
+          {status.loadedOllama.length > 0 && (
+            <p className="caps-hint">
+              Carregados no Ollama: {status.loadedOllama.map((m) => m.name).join(", ")}
+            </p>
+          )}
+          {status.llama && (
+            <p className="caps-hint">
+              llama-server: {status.llama.alias} em {status.llama.baseUrl}
+              {status.llama.external ? " (externo)" : ""}
+            </p>
+          )}
+          <div className="route-actions">
+            <button
+              className="btn small"
+              onClick={clearQueue}
+              disabled={clearing || status.pending.length === 0}
+            >
+              {clearing ? "Limpando…" : `Limpar fila (${status.pending.length})`}
+            </button>
+            {note && <span className="caps-hint">{note}</span>}
+          </div>
+        </div>
+      )}
+      <div className="caps-section">
+        <h3>Modelos locais</h3>
+        <p className="caps-hint">
+          Do Ollama e dos perfis do llama-server, todos passando pela fila. "Testar" faz uma chamada mínima de
+          verdade.
+        </p>
+        {localModels.length === 0 ? (
+          <p className="caps-hint">
+            Nenhum modelo local no catálogo agora — confirme se a fila e o Ollama estão de pé.
+          </p>
+        ) : (
+          <div className="route-list">
+            {localModels.map((m) => {
+              const key = modelKey(m)
+              const c = health.models[key]
+              const isImage = !!m.capabilities?.input?.includes("image")
+              return (
+                <div key={key} className="local-model">
+                  <div className="route-role-head">
+                    <strong>{checkSymbol(c)} {m.name || m.id}</strong>
+                    <span className="route-role-agent">ollama/{m.id}</span>
+                    <span className="route-role-cost">
+                      {fmtContext(m.limit?.context)} · {m.capabilities?.tools ? "tools" : "sem tools"}
+                      {isImage ? " · imagem" : ""}
+                    </span>
+                    <button
+                      className="btn small"
+                      disabled={c?.status === "testing"}
+                      onClick={() => onCheckModel(key, true)}
+                    >
+                      {c?.status === "testing" ? "Testando…" : "Testar"}
+                    </button>
+                  </div>
+                  {c?.status === "fail" && c.error && (
+                    <span className="preview-error">{shortValue(c.error, 160)}</span>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+      {status && (
+        <div className="caps-section">
+          <h3>llama-server</h3>
+          <p className="caps-hint">
+            Perfis em <code>{status.configPath}</code> (fora do git). Sem <code>gguf</code>, use <code>url</code>{" "}
+            para um llama-server já rodando. Exemplo: <code>local-queue/local-models.example.json</code>.
+          </p>
+          {status.profiles.length === 0 ? (
+            <p className="caps-hint">Nenhum perfil configurado ainda.</p>
+          ) : (
+            <div className="route-list">
+              {status.profiles.map((p) => (
+                <div key={p.alias} className="local-profile">
+                  <div className="route-role-head">
+                    <strong>{p.name}</strong>
+                    <span className="route-role-agent">ollama/{p.alias}</span>
+                    <span className="route-role-cost">
+                      {fmtContext(p.ctx)}
+                      {p.vision ? " · visão" : ""}
+                      {p.tools ? " · tools" : ""}
+                    </span>
+                    <span className={`route-tag ${p.running ? "good" : ""}`}>
+                      {p.running
+                        ? "rodando"
+                        : p.kind === "url"
+                          ? "externo"
+                          : p.hasGguf
+                            ? "pronto"
+                            : "sem GGUF"}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 type Verdict = "APROVADO" | "REPROVADO"
 
 function outcomeOf(s: SessionInfo, running: boolean, verdict?: Verdict) {
@@ -1816,7 +2074,7 @@ export default function App() {
   const [showLogs, setShowLogs] = useState(false)
   const [active, setActive] = useState<Record<string, { type: string }>>({})
   const [rightTab, setRightTab] = useState<
-    "preview" | "tasks" | "code" | "caps" | "agents" | "providers" | "routing" | "git" | "memory"
+    "preview" | "tasks" | "code" | "caps" | "agents" | "providers" | "routing" | "local" | "git" | "memory"
   >("preview")
 
   const [projectDir, setProjectDir] = useState<string>(() => localStorage.getItem(PROJECT_STORAGE) || WORKSPACE)
@@ -1965,7 +2223,22 @@ export default function App() {
       testingModelsRef.current.add(key)
       updateHealth((h) => ({ ...h, models: { ...h.models, [key]: { status: "testing" } } }))
       try {
-        await api.testModel({ providerID, id })
+        const timeoutMs = providerID === "ollama" ? 300000 : undefined
+        let tested = false
+        for (let attempt = 0; attempt < 2 && !tested; attempt++) {
+          try {
+            await api.testModel({ providerID, id }, timeoutMs)
+            tested = true
+          } catch (e) {
+            // Primeira chamada logo depois de subir o motor pode não enxergar um modelo recém-descoberto
+            // (ex.: Ollama); tenta mais uma vez antes de marcar como indisponível.
+            if (attempt === 0 && /Model not found/i.test(String(e))) {
+              await new Promise((resolve) => setTimeout(resolve, 1500))
+              continue
+            }
+            throw e
+          }
+        }
         updateHealth((h) => ({
           ...h,
           models: { ...h.models, [key]: { status: "ok", at: Date.now() } },
@@ -3375,6 +3648,15 @@ export default function App() {
               Roteamento
             </button>
             <button
+              className={`tab ${rightTab === "local" ? "active" : ""}`}
+              onClick={() => {
+                setRightTab("local")
+                loadProviders()
+              }}
+            >
+              Local
+            </button>
+            <button
               className={`tab ${rightTab === "git" ? "active" : ""}`}
               onClick={() => {
                 setRightTab("git")
@@ -3463,6 +3745,8 @@ export default function App() {
                 {providersLoading ? "Carregando…" : "Atualizar"}
               </button>
             </div>
+          ) : rightTab === "local" ? (
+            <div className="preview-actions" />
           ) : rightTab === "git" ? (
             <div className="preview-actions">
               <button className="btn small" onClick={runAudit} disabled={!model}>
@@ -3608,6 +3892,8 @@ export default function App() {
             health={health}
             onCheckModel={checkModel}
           />
+        ) : rightTab === "local" ? (
+          <LocalPane models={models} health={health} onCheckModel={checkModel} />
         ) : rightTab === "git" ? (
           <div className="git-pane">
             {gitError && <div className="preview-error">{gitError}</div>}

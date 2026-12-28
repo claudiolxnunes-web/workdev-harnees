@@ -228,8 +228,49 @@ export type PreviewStatus = {
   logs: string
 }
 
+export type LocalQueueJob = {
+  id: number
+  model: string
+  kind: "ollama" | "llama"
+  path: string
+  status: string
+  queuedAt: number
+  startedAt?: number
+  endedAt?: number
+  elapsedMs: number
+  waitingMs: number
+  error?: string
+  position?: number
+}
+export type LocalQueueStatus = {
+  ok: boolean
+  active: LocalQueueJob | null
+  pending: LocalQueueJob[]
+  history: LocalQueueJob[]
+  loadedOllama: { name: string; size_vram?: number }[]
+  llama: { alias: string; baseUrl: string; external: boolean; startedAt: number } | null
+  profiles: {
+    alias: string
+    name: string
+    kind: "gguf" | "url"
+    ctx: number
+    vision: boolean
+    tools: boolean
+    hasGguf: boolean
+    running: boolean
+  }[]
+  gpu: { index: number; name: string; usedMiB: number; totalMiB: number }[] | null
+  llamaDevices: string | null
+  configPath: string
+  ollamaUrl: string
+  queueLength: number
+}
+
 export const preview = {
   status: () => request<PreviewStatus>("/preview/status"),
+  queue: () => request<LocalQueueStatus>("/preview/queue"),
+  clearQueue: () =>
+    request<{ ok: boolean; cleared: number }>("/preview/queue/clear", { method: "POST", body: JSON.stringify({}) }),
   setProject: (dir: string) =>
     request<{ ok: boolean; projectRoot: string }>("/preview/project", {
       method: "POST",

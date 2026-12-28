@@ -117,6 +117,16 @@ if ! up http://127.0.0.1:11434/api/version; then
       nohup ollama serve > "$LOGS/ollama.log" 2>&1 & echo $! > "$PIDS/ollama.pid" )
 fi
 
+# 1b) Fila local (GPU): fala OpenAI/Ollama-compatible em 8791 e serializa ollama + llama-server
+# Usa o llama-server com CUDA se houver um em ~/llama-cuda; senão, o do PATH (ou LLAMA_SERVER_BIN).
+if [ -z "${LLAMA_SERVER_BIN:-}" ] && [ -x "$HOME/llama-cuda/llama-server" ]; then
+  export LLAMA_SERVER_BIN="$HOME/llama-cuda/llama-server"
+fi
+if ! up http://127.0.0.1:8791/health; then
+  echo "subindo fila local na 8791…"
+  ( cd "$H" && LOCAL_QUEUE_PORT=8791 nohup bun local-queue/server.ts > "$LOGS/local-queue.log" 2>&1 & echo $! > "$PIDS/local-queue.pid" )
+fi
+
 # 2) Engine opencode (serve)
 if ! up -u "opencode:$OPENCODE_PASSWORD" http://127.0.0.1:4096/api/info; then
   if [ -z "${DEEPSEEK_API_KEY:-}" ] && [ -n "${DSH_SECRET_DEEPSEEK_API_KEY:-}" ]; then
@@ -148,5 +158,6 @@ echo "  app:      http://127.0.0.1:5273"
 echo "  engine:   http://127.0.0.1:4096  (usuário opencode; senha em .home/secrets/engine-password)"
 echo "  preview:  http://127.0.0.1:8790  (token em .home/secrets/preview-token)"
 echo "  ollama:   http://127.0.0.1:11434"
+echo "  fila local: http://127.0.0.1:8791 (ollama via /api/tags e /v1)"
 echo "  logs:     $LOGS"
 echo "  parar:    ./stop.sh"

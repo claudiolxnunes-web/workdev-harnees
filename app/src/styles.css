@@ -617,6 +617,8 @@ pre {
 .preview-title.tabs {
   display: flex;
   gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
 
 .tab {
@@ -2325,4 +2327,64 @@ pre {
   font-size: 11px;
   color: var(--bad);
   word-break: break-word;
+}
+
+/* ---------- Fila local (GPU) ---------- */
+.local-gpu-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 4px 10px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.local-gpu-name {
+  color: var(--text);
+}
+.local-gpu-nums {
+  font-family: ui-monospace, monospace;
+}
+.local-gpu-bar {
+  grid-column: 1 / -1;
+  height: 5px;
+  border-radius: 4px;
+  background: var(--border);
+  overflow: hidden;
+}
+.local-gpu-bar span {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), #9ece6a);
+}
+.local-jobs {
+  margin-top: 4px;
+}
+.local-job {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 12px;
+}
+.local-job.running {
+  border-color: #2f5c3a;
+}
+.local-job.error strong {
+  color: var(--bad);
+}
+.local-model,
+.local-profile {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.local-model .route-role-head .btn {
+  margin-left: 4px;
 }

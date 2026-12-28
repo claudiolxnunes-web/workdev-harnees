@@ -1,0 +1,22 @@
+{
+  "llama": {
+    "qwen3-vl": {
+      "name": "Qwen3-VL (local)",
+      "gguf": "/caminho/para/qwen3-vl.gguf",
+      "mmproj": "/caminho/para/mmproj.gguf",
+      "ctx": 16384,
+      "ngl": 99,
+      "port": 8800,
+      "tools": true,
+      "vision": true
+    },
+    "nosso-v4": {
+      "name": "Nosso V4 (local)",
+      "gguf": "/caminho/para/nosso-v4.gguf",
+      "ctx": 32768,
+      "ngl": 99,
+      "port": 8800,
+      "tools": true
+    }
+  }
+}

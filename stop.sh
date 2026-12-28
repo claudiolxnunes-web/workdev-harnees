@@ -14,7 +14,7 @@ if [ -n "$TOKEN" ]; then
     -H "x-workdev-token: $TOKEN" -H "Origin: http://127.0.0.1:5273" >/dev/null 2>&1 || true
 fi
 
-for n in app preview engine ollama; do
+for n in app preview engine local-queue ollama; do
   f="$PIDS/$n.pid"
   if [ -f "$f" ]; then
     pid="$(cat "$f")"

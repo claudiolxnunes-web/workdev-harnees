@@ -27,6 +27,12 @@
       "discovery": {
         "format": "openai"
       }
+    },
+    "ollama": {
+      "name": "Ollama (fila local)",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8791/v1"
+      }
     }
   },
   "permissions": [

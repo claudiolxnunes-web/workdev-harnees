@@ -1153,6 +1153,22 @@ const server = Bun.serve({
         return json({ error: e instanceof Error ? e.message : String(e) }, 400)
       }
     }
+    if (url.pathname === "/queue" || url.pathname === "/queue/clear") {
+      const base = "http://127.0.0.1:8791"
+      try {
+        if (url.pathname === "/queue" && req.method === "GET") {
+          const r = await fetch(`${base}/api/queue`, { signal: AbortSignal.timeout(2000) })
+          return json(await r.json(), r.status)
+        }
+        if (url.pathname === "/queue/clear" && req.method === "POST") {
+          const r = await fetch(`${base}/api/queue/clear`, { method: "POST", signal: AbortSignal.timeout(2000) })
+          return json(await r.json(), r.status)
+        }
+        return json({ error: "Método não permitido." }, 405)
+      } catch {
+        return json({ ok: false, error: "fila local fora do ar (porta 8791)" }, 503)
+      }
+    }
     if (url.pathname === "/git/status") {
       try {
         return json(gitStatus(url.searchParams.get("dir")))
