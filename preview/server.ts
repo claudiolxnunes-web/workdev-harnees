@@ -81,6 +81,237 @@ function writeAgentModel(name: string, model: string) {
   return { ok: true, agent: name, model: model || null }
 }
 
+// ---------- Configuração completa dos agentes (prompt, descrição, modo, modelo e permissões) ----------
+const AGENT_MODES = new Set(["primary", "subagent", "all"])
+const PERMISSION_EFFECTS = new Set(["allow", "ask", "deny"])
+
+type AgentPermission = { action: string; resource: string; effect: string; comment?: string }
+type AgentFile = {
+  name: string
+  description: string
+  mode: string
+  model: string | null
+  permissions: AgentPermission[]
+  prompt: string
+}
+
+function agentsDir() {
+  return resolve(HARNESS_DIR, ".home", "config", "opencode", "agents")
+}
+
+/** Escalar YAML: sem aspas quando é seguro (mantém o formato dos arquivos), senão JSON entre aspas. */
+function yamlString(value: string) {
+  if (
+    value !== "" &&
+    value.trim() === value &&
+    !/^[\s\-?:,[\]{}#&*!|>'"%@`]/.test(value) &&
+    !/[\n\r\t]/.test(value) &&
+    !/: |:$| #/.test(value)
+  ) {
+    return value
+  }
+  return JSON.stringify(value)
+}
+
+function parseYamlScalar(raw: string) {
+  const value = raw.trim()
+  if (value.startsWith('"')) {
+    try {
+      const parsed = JSON.parse(value)
+      if (typeof parsed === "string") return parsed
+    } catch {}
+  }
+  if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replaceAll("''", "'")
+  return value
+}
+
+function splitAgentMarkdown(text: string) {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*\r?\n?([\s\S]*)$/.exec(text)
+  if (!m) return null
+  return { front: m[1].split(/\r?\n/), prompt: m[2] ?? "" }
+}
+
+function parseAgentPermissions(lines: string[]): AgentPermission[] {
+  const rules: AgentPermission[] = []
+  let pendingComments: string[] = []
+  let current: AgentPermission | null = null
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    if (trimmed.startsWith("#")) {
+      pendingComments.push(trimmed.replace(/^#\s?/, ""))
+      continue
+    }
+    const start = /^\s*-\s+([A-Za-z_][\w-]*):\s*(.*)$/.exec(line)
+    if (start) {
+      current = { action: "", resource: "", effect: "", ...(pendingComments.length ? { comment: pendingComments.join(" ") } : {}) }
+      pendingComments = []
+      rules.push(current)
+      setPermissionField(current, start[1], parseYamlScalar(start[2]))
+      continue
+    }
+    const prop = /^\s+([A-Za-z_][\w-]*):\s*(.*)$/.exec(line)
+    if (prop && current) setPermissionField(current, prop[1], parseYamlScalar(prop[2]))
+  }
+  return rules.filter((r) => r.action && r.resource)
+}
+
+function setPermissionField(rule: AgentPermission, key: string, value: string) {
+  if (key === "action") rule.action = value
+  else if (key === "resource") rule.resource = value
+  else if (key === "effect") rule.effect = value
+}
+
+function readAgentFile(name: string): AgentFile {
+  const text = readFileSync(agentConfigPath(name), "utf8")
+  const split = splitAgentMarkdown(text)
+  if (!split) throw new Error("Agente sem frontmatter.")
+  const { front, prompt } = split
+  const scalar = (key: string) => {
+    const line = front.find((l) => new RegExp(`^${key}:`).test(l))
+    if (line === undefined) return ""
+    return parseYamlScalar(line.slice(line.indexOf(":") + 1))
+  }
+  const start = front.findIndex((l) => /^permissions:\s*$/.test(l))
+  let permissions: AgentPermission[] = []
+  if (start >= 0) {
+    const block: string[] = []
+    for (let i = start + 1; i < front.length; i++) {
+      if (/^[A-Za-z_][\w-]*:/.test(front[i])) break
+      block.push(front[i])
+    }
+    permissions = parseAgentPermissions(block)
+  }
+  const rawMode = scalar("mode")
+  return {
+    name,
+    description: scalar("description"),
+    mode: AGENT_MODES.has(rawMode) ? rawMode : "subagent",
+    model: scalar("model") || null,
+    permissions,
+    prompt: prompt.replace(/^\r?\n+/, "").trimEnd(),
+  }
+}
+
+function listAgentFiles(): AgentFile[] {
+  const dir = agentsDir()
+  if (!existsSync(dir)) return []
+  const names = readdirSync(dir)
+    .filter((f) => f.endsWith(".md"))
+    .map((f) => f.slice(0, -3))
+    .filter((n) => AGENT_NAME.test(n))
+    .sort()
+  const agents: AgentFile[] = []
+  for (const name of names) {
+    try {
+      agents.push(readAgentFile(name))
+    } catch {}
+  }
+  return agents
+}
+
+function agentPermissionLines(rules: AgentPermission[]) {
+  if (rules.length === 0) return [] as string[]
+  const lines = ["permissions:"]
+  for (const rule of rules) {
+    const comment = (rule.comment ?? "").trim().replace(/\s+/g, " ")
+    if (comment) lines.push(`  # ${comment}`)
+    lines.push(`  - action: ${yamlString(rule.action)}`)
+    lines.push(`    resource: ${yamlString(rule.resource)}`)
+    lines.push(`    effect: ${yamlString(rule.effect)}`)
+  }
+  return lines
+}
+
+function validateAgentInput(raw: unknown, create: boolean): AgentFile {
+  const body = (raw ?? {}) as Record<string, unknown>
+  const name = typeof body.name === "string" ? body.name.trim() : ""
+  if (!AGENT_NAME.test(name)) throw new Error("Nome de agente inválido (use a-z, 0-9, _ ou -, até 40).")
+  const file = agentConfigPath(name)
+  if (create && existsSync(file)) throw new Error("Já existe um agente com esse nome.")
+  if (!create && !existsSync(file)) throw new Error("Agente não encontrado.")
+
+  const description = typeof body.description === "string" ? body.description.trim() : ""
+  if (description.length > 500 || /[\r\n]/.test(description)) {
+    throw new Error("Descrição inválida (uma linha, até 500 caracteres).")
+  }
+  const mode = typeof body.mode === "string" ? body.mode.trim() : ""
+  if (!AGENT_MODES.has(mode)) throw new Error("Modo inválido (primary, subagent ou all).")
+  const model = typeof body.model === "string" ? body.model.trim() : ""
+  if (model && !MODEL_REF.test(model)) throw new Error("Modelo inválido (use provider/modelo).")
+  const prompt = typeof body.prompt === "string" ? body.prompt : ""
+  if (prompt.length > 200_000) throw new Error("Prompt grande demais.")
+
+  const permissions: AgentPermission[] = []
+  for (const item of Array.isArray(body.permissions) ? body.permissions : []) {
+    const rule = (item ?? {}) as Record<string, unknown>
+    const action = typeof rule.action === "string" ? rule.action.trim() : ""
+    const resource = typeof rule.resource === "string" ? rule.resource.trim() : ""
+    const effect = typeof rule.effect === "string" ? rule.effect.trim() : ""
+    const comment = typeof rule.comment === "string" ? rule.comment.trim() : ""
+    if (!action || !resource) throw new Error("Cada permissão precisa de action e resource.")
+    if (/[\r\n]/.test(action) || /[\r\n]/.test(resource) || action.length > 200 || resource.length > 200) {
+      throw new Error("Permissão inválida.")
+    }
+    if (!PERMISSION_EFFECTS.has(effect)) throw new Error("Efeito de permissão inválido (allow, ask ou deny).")
+    if (/[\r\n]/.test(comment) || comment.length > 300) throw new Error("Comentário de permissão inválido.")
+    permissions.push({ action, resource, effect, ...(comment ? { comment } : {}) })
+  }
+
+  return { name, description, mode, model: model || null, permissions, prompt }
+}
+
+function writeAgentFile(fields: AgentFile, create: boolean) {
+  const file = agentConfigPath(fields.name)
+  let front: string[]
+  if (create || !existsSync(file)) {
+    front = [`name: ${fields.name}`]
+  } else {
+    const split = splitAgentMarkdown(readFileSync(file, "utf8"))
+    if (!split) throw new Error("Agente sem frontmatter.")
+    front = split.front
+  }
+  const upsert = (key: string, value: string | null, after: string[]) => {
+    const re = new RegExp(`^${key}:`)
+    const idx = front.findIndex((l) => re.test(l))
+    if (value === null) {
+      if (idx >= 0) front.splice(idx, 1)
+      return
+    }
+    const line = `${key}: ${yamlString(value)}`
+    if (idx >= 0) {
+      front[idx] = line
+      return
+    }
+    for (const prev of after) {
+      const p = front.findIndex((l) => new RegExp(`^${prev}:`).test(l))
+      if (p >= 0) {
+        front.splice(p + 1, 0, line)
+        return
+      }
+    }
+    front.push(line)
+  }
+  upsert("description", fields.description, ["name"])
+  upsert("mode", fields.mode, ["description", "name"])
+  upsert("model", fields.model, ["mode", "description", "name"])
+
+  const permStart = front.findIndex((l) => /^permissions:\s*$/.test(l))
+  if (permStart >= 0) {
+    let end = permStart + 1
+    while (end < front.length && !/^[A-Za-z_][\w-]*:/.test(front[end])) end++
+    front.splice(permStart, end - permStart, ...agentPermissionLines(fields.permissions))
+  } else if (fields.permissions.length > 0) {
+    front.push(...agentPermissionLines(fields.permissions))
+  }
+  while (front.length > 0 && front[front.length - 1].trim() === "") front.pop()
+
+  const prompt = fields.prompt.replace(/\r\n/g, "\n").trimEnd()
+  const output = `---\n${front.join("\n")}\n---\n${prompt ? `${prompt}\n` : ""}`
+  writeFileSync(file, output, "utf8")
+  return readAgentFile(fields.name)
+}
+
 function realOrThrow(raw: string): string {
   try {
     return realpathSync(resolve(raw))
@@ -824,6 +1055,31 @@ const server = Bun.serve({
           return json({ error: "Informe { path, content }." }, 400)
         }
         return json(writeText(body.path, body.content))
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/agents") {
+      try {
+        if (req.method !== "GET") return json({ error: "Método não permitido." }, 405)
+        return json({ agents: listAgentFiles() })
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/agent") {
+      try {
+        if (req.method === "GET") {
+          const name = url.searchParams.get("agent") || ""
+          if (!AGENT_NAME.test(name)) return json({ error: "Agente inválido." }, 400)
+          return json(readAgentFile(name))
+        }
+        if (req.method === "POST") {
+          const body = await req.json().catch(() => ({}))
+          const create = Boolean((body as { create?: unknown }).create)
+          return json({ ok: true, agent: writeAgentFile(validateAgentInput(body, create), create) })
+        }
+        return json({ error: "Método não permitido." }, 405)
       } catch (e) {
         return json({ error: e instanceof Error ? e.message : String(e) }, 400)
       }

@@ -8,7 +8,9 @@ import {
   projects,
   setDirectory,
   WORKSPACE,
+  type AgentConfigFile,
   type AgentInfo,
+  type AgentPermission,
   type CommandInfo,
   type FsEntry,
   type FsFile,
@@ -630,6 +632,351 @@ function ProvidersPane({
   )
 }
 
+const AGENT_MODES = [
+  { value: "primary", label: "primary — agente da sessão" },
+  { value: "subagent", label: "subagent — chamado por outro agente" },
+  { value: "all", label: "all — sessão ou subagente" },
+]
+const AGENT_ACTIONS = ["edit", "shell", "subagent", "read", "glob", "grep", "webfetch", "arquivos_*"]
+
+type AgentPermissionDraft = {
+  action: string
+  resource: string
+  effect: AgentPermission["effect"]
+  comment: string
+}
+
+function AgentEditor({
+  agent,
+  models,
+  creating,
+  onSaved,
+  onCancel,
+}: {
+  agent: AgentConfigFile
+  models: ModelInfo[]
+  creating?: boolean
+  onSaved: (agent: AgentConfigFile) => void
+  onCancel?: () => void
+}) {
+  const [draft, setDraft] = useState(() => ({
+    name: agent.name,
+    description: agent.description,
+    mode: agent.mode || "subagent",
+    model: agent.model ?? "",
+    permissions: agent.permissions.map(
+      (p): AgentPermissionDraft => ({
+        action: p.action,
+        resource: p.resource,
+        effect: p.effect,
+        comment: p.comment ?? "",
+      }),
+    ),
+    prompt: agent.prompt,
+  }))
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null)
+  const groups = useMemo(() => groupModels(models), [models])
+  const set = (patch: Partial<typeof draft>) => setDraft((d) => ({ ...d, ...patch }))
+  const setRule = (index: number, patch: Partial<AgentPermissionDraft>) =>
+    setDraft((d) => ({
+      ...d,
+      permissions: d.permissions.map((rule, i) => (i === index ? { ...rule, ...patch } : rule)),
+    }))
+
+  async function save() {
+    setBusy(true)
+    setNote(null)
+    try {
+      const name = draft.name.trim()
+      if (!/^[a-z0-9_-]{1,40}$/.test(name)) throw new Error("Nome inválido (use a-z, 0-9, _ ou -, até 40).")
+      const permissions: AgentPermission[] = draft.permissions
+        .filter((r) => r.action.trim() || r.resource.trim() || r.comment.trim())
+        .map((r) => ({
+          action: r.action.trim(),
+          resource: r.resource.trim(),
+          effect: r.effect,
+          ...(r.comment.trim() ? { comment: r.comment.trim() } : {}),
+        }))
+      if (permissions.some((r) => !r.action || !r.resource)) {
+        throw new Error("Cada permissão precisa de action e resource.")
+      }
+      const saved = await agentConfig.save({
+        name,
+        description: draft.description.trim(),
+        mode: draft.mode,
+        model: draft.model,
+        permissions,
+        prompt: draft.prompt,
+        ...(creating ? { create: true } : {}),
+      })
+      setNote({ ok: true, text: "Salvo ✓ — o motor recarrega o agente na hora." })
+      onSaved(saved.agent)
+    } catch (e) {
+      setNote({ ok: false, text: String(e) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="agent-editor">
+      <div className="agent-editor-head">
+        <strong>{creating ? "Novo agente" : draft.name}</strong>
+        {!creating && <span className="agent-path">agents/{draft.name}.md</span>}
+        <span className="provider-spacer" />
+        {onCancel && (
+          <button type="button" className="btn small" onClick={onCancel} disabled={busy}>
+            Cancelar
+          </button>
+        )}
+        <button type="button" className="btn primary small" onClick={save} disabled={busy}>
+          {busy ? "Salvando…" : "Salvar agente"}
+        </button>
+      </div>
+      {creating && (
+        <label className="agent-field">
+          <span>Nome (vira o arquivo agents/nome.md)</span>
+          <input
+            className="agent-input"
+            value={draft.name}
+            onChange={(e) => set({ name: e.target.value })}
+            placeholder="ex.: pesquisador"
+            spellCheck={false}
+          />
+        </label>
+      )}
+      <label className="agent-field">
+        <span>Descrição</span>
+        <input
+          className="agent-input"
+          value={draft.description}
+          onChange={(e) => set({ description: e.target.value })}
+          placeholder="O que este agente faz (uma linha, aparece em Capacidades)"
+        />
+      </label>
+      <div className="agent-row">
+        <label className="agent-field">
+          <span>Modo</span>
+          <select className="agent-input" value={draft.mode} onChange={(e) => set({ mode: e.target.value })}>
+            {AGENT_MODES.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="agent-field">
+          <span>Modelo</span>
+          <select className="agent-input" value={draft.model} onChange={(e) => set({ model: e.target.value })}>
+            <option value="">(padrão do motor)</option>
+            {[...groups.entries()].map(([provider, list]) => (
+              <optgroup key={provider} label={provider}>
+                {list.map((m) => (
+                  <option key={modelKey(m)} value={modelKey(m)}>
+                    {m.name || m.id}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
+        </label>
+      </div>
+      <label className="agent-field">
+        <span>Prompt (instruções do agente)</span>
+        <textarea
+          className="agent-prompt"
+          value={draft.prompt}
+          onChange={(e) => set({ prompt: e.target.value })}
+          rows={16}
+          spellCheck={false}
+        />
+      </label>
+      <div className="agent-field">
+        <div className="agent-perms-head">
+          <span>Permissões — a última regra que combina com a ação vale</span>
+          <button
+            type="button"
+            className="btn small"
+            onClick={() =>
+              setDraft((d) => ({
+                ...d,
+                permissions: [...d.permissions, { action: "", resource: "*", effect: "ask", comment: "" }],
+              }))
+            }
+          >
+            + Regra
+          </button>
+        </div>
+        {draft.permissions.length === 0 && (
+          <span className="caps-hint">Sem regras próprias — herda as permissões padrão do motor.</span>
+        )}
+        {draft.permissions.map((rule, i) => (
+          <div className="agent-perm-row" key={i}>
+            <input
+              className="agent-input"
+              list="agent-permission-actions"
+              placeholder="action (ex.: shell)"
+              value={rule.action}
+              onChange={(e) => setRule(i, { action: e.target.value })}
+              spellCheck={false}
+            />
+            <input
+              className="agent-input"
+              placeholder='resource (ex.: "*" ou "*secret*")'
+              value={rule.resource}
+              onChange={(e) => setRule(i, { resource: e.target.value })}
+              spellCheck={false}
+            />
+            <select
+              className="agent-input agent-perm-effect"
+              value={rule.effect}
+              onChange={(e) => setRule(i, { effect: e.target.value as AgentPermission["effect"] })}
+            >
+              <option value="allow">allow</option>
+              <option value="ask">ask</option>
+              <option value="deny">deny</option>
+            </select>
+            <input
+              className="agent-input"
+              placeholder="comentário (opcional)"
+              value={rule.comment}
+              onChange={(e) => setRule(i, { comment: e.target.value })}
+            />
+            <button
+              type="button"
+              className="btn small"
+              title="Remover regra"
+              onClick={() =>
+                setDraft((d) => ({ ...d, permissions: d.permissions.filter((_, j) => j !== i) }))
+              }
+            >
+              ✕
+            </button>
+          </div>
+        ))}
+        <datalist id="agent-permission-actions">
+          {AGENT_ACTIONS.map((action) => (
+            <option key={action} value={action} />
+          ))}
+        </datalist>
+      </div>
+      {note && <div className={note.ok ? "memory-note" : "preview-error"}>{note.text}</div>}
+    </div>
+  )
+}
+
+function AgentsPane({
+  models,
+  onChanged,
+}: {
+  models: ModelInfo[]
+  onChanged: (name: string, model: string | null) => void
+}) {
+  const [list, setList] = useState<AgentConfigFile[] | null>(null)
+  const [selected, setSelected] = useState<string | null>(null)
+  const [creating, setCreating] = useState(false)
+  const [error, setError] = useState("")
+  const [reloadToken, setReloadToken] = useState(0)
+  const [flash, setFlash] = useState("")
+
+  useEffect(() => {
+    let cancelled = false
+    setError("")
+    agentConfig
+      .list()
+      .then((agents) => {
+        if (cancelled) return
+        setList(agents)
+        setSelected((cur) => {
+          if (cur && agents.some((a) => a.name === cur)) return cur
+          return agents.find((a) => a.name === "orquestrador")?.name ?? agents[0]?.name ?? null
+        })
+      })
+      .catch((e) => {
+        if (!cancelled) setError(String(e))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [reloadToken])
+
+  const current = list?.find((a) => a.name === selected) ?? null
+
+  return (
+    <div className="agents-pane">
+      {error && <div className="preview-error">{error}</div>}
+      {flash && <div className="memory-note">{flash}</div>}
+      <div className="agent-rail">
+        {(list ?? []).map((a) => (
+          <button
+            key={a.name}
+            type="button"
+            className={`agent-tab ${!creating && selected === a.name ? "active" : ""}`}
+            onClick={() => {
+              setCreating(false)
+              setSelected(a.name)
+            }}
+          >
+            {a.name}
+          </button>
+        ))}
+        <button
+          type="button"
+          className={`agent-tab agent-new ${creating ? "active" : ""}`}
+          onClick={() => setCreating(true)}
+        >
+          + Novo
+        </button>
+        <span className="provider-spacer" />
+        <button type="button" className="btn small" onClick={() => setReloadToken((n) => n + 1)}>
+          Recarregar
+        </button>
+      </div>
+      {list === null && !error ? (
+        <span className="caps-hint">Carregando agentes…</span>
+      ) : creating ? (
+        <AgentEditor
+          key="novo-agente"
+          agent={{ name: "", description: "", mode: "subagent", model: null, permissions: [], prompt: "" }}
+          models={models}
+          creating
+          onSaved={(saved) => {
+            setCreating(false)
+            setSelected(saved.name)
+            setFlash(`Agente "${saved.name}" salvo ✓ — o motor recarrega na hora.`)
+            setList((prev) =>
+              [...(prev ?? []).filter((a) => a.name !== saved.name), saved].sort((a, b) =>
+                a.name.localeCompare(b.name),
+              ),
+            )
+            onChanged(saved.name, saved.model)
+            setReloadToken((n) => n + 1)
+          }}
+          onCancel={() => setCreating(false)}
+        />
+      ) : current ? (
+        <AgentEditor
+          key={current.name}
+          agent={current}
+          models={models}
+          onSaved={(saved) => {
+            setList((prev) => (prev ?? []).map((a) => (a.name === saved.name ? saved : a)))
+            setFlash(`Agente "${saved.name}" salvo ✓ — o motor recarrega na hora.`)
+            onChanged(saved.name, saved.model)
+          }}
+        />
+      ) : (
+        <div className="caps-hint">Nenhum agente em .home/config/opencode/agents.</div>
+      )}
+      <div className="role-hint">
+        As mudanças gravam em .home/config/opencode/agents/&lt;nome&gt;.md e o motor recarrega o agente na hora.
+        Campos do arquivo que não aparecem aqui (ex.: request) são preservados.
+      </div>
+    </div>
+  )
+}
+
 type Verdict = "APROVADO" | "REPROVADO"
 
 function outcomeOf(s: SessionInfo, running: boolean, verdict?: Verdict) {
@@ -831,7 +1178,7 @@ export default function App() {
   const [showLogs, setShowLogs] = useState(false)
   const [active, setActive] = useState<Record<string, { type: string }>>({})
   const [rightTab, setRightTab] = useState<
-    "preview" | "tasks" | "code" | "caps" | "providers" | "git" | "memory"
+    "preview" | "tasks" | "code" | "caps" | "agents" | "providers" | "git" | "memory"
   >("preview")
 
   const [projectDir, setProjectDir] = useState<string>(() => localStorage.getItem(PROJECT_STORAGE) || WORKSPACE)
@@ -1362,6 +1709,15 @@ export default function App() {
       setRoleNote("salvo ✓")
     } catch (e) {
       setRoleNote(String(e))
+    }
+  }
+
+  async function refreshAgentsAfterEdit(name: string, model: string | null) {
+    try {
+      setAgents(await api.agents())
+    } catch {}
+    if (ROLE_AGENTS.some((r) => r.id === name)) {
+      setRoleModels((prev) => ({ ...prev, [name]: model ?? "" }))
     }
   }
 
@@ -2002,6 +2358,12 @@ export default function App() {
               Capacidades
             </button>
             <button
+              className={`tab ${rightTab === "agents" ? "active" : ""}`}
+              onClick={() => setRightTab("agents")}
+            >
+              Agentes
+            </button>
+            <button
               className={`tab ${rightTab === "providers" ? "active" : ""}`}
               onClick={() => {
                 setRightTab("providers")
@@ -2078,6 +2440,8 @@ export default function App() {
                 {capsLoading ? "Carregando…" : "Atualizar"}
               </button>
             </div>
+          ) : rightTab === "agents" ? (
+            <div className="preview-actions" />
           ) : rightTab === "providers" ? (
             <div className="preview-actions">
               <button className="btn small" onClick={() => loadProviders()} disabled={providersLoading}>
@@ -2202,6 +2566,8 @@ export default function App() {
           </div>
         ) : rightTab === "caps" ? (
           <CapabilitiesPane agents={agents} models={models} caps={caps} loading={capsLoading} />
+        ) : rightTab === "agents" ? (
+          <AgentsPane models={models} onChanged={refreshAgentsAfterEdit} />
         ) : rightTab === "providers" ? (
           <ProvidersPane
             integrations={integrations}

@@ -69,6 +69,15 @@ export type IntegrationInfo = {
   methods: IntegrationMethod[]
   connections: IntegrationConnection[]
 }
+export type AgentPermission = { action: string; resource: string; effect: "allow" | "ask" | "deny"; comment?: string }
+export type AgentConfigFile = {
+  name: string
+  description: string
+  mode: "primary" | "subagent" | "all" | string
+  model: string | null
+  permissions: AgentPermission[]
+  prompt: string
+}
 export type SelectedElement = {
   selector: string
   tag: string
@@ -203,6 +212,13 @@ export const agentConfig = {
     request<{ ok: boolean; agent: string; model: string | null }>("/preview/agent-model", {
       method: "POST",
       body: JSON.stringify({ agent: name, model }),
+    }),
+  list: async () => (await request<{ agents: AgentConfigFile[] }>("/preview/agents")).agents,
+  get: (name: string) => request<AgentConfigFile>(`/preview/agent?agent=${encodeURIComponent(name)}`),
+  save: (agent: Omit<AgentConfigFile, "model"> & { model: string; create?: boolean }) =>
+    request<{ ok: boolean; agent: AgentConfigFile }>("/preview/agent", {
+      method: "POST",
+      body: JSON.stringify(agent),
     }),
 }
 
