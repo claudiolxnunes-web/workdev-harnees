@@ -9,6 +9,26 @@
       "{env:WORKDEV_HARNESS_HOME}/skills"
     ]
   },
+  "providers": {
+    "freellmapi": {
+      "name": "FreeLLMAPI",
+      "settings": {
+        "baseURL": "http://127.0.0.1:3001/v1"
+      },
+      "discovery": {
+        "format": "openai"
+      }
+    },
+    "9router": {
+      "name": "9Router",
+      "settings": {
+        "baseURL": "http://127.0.0.1:20128/v1"
+      },
+      "discovery": {
+        "format": "openai"
+      }
+    }
+  },
   "permissions": [
     {
       "action": "execute",

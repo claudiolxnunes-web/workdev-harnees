@@ -449,6 +449,8 @@ const POPULAR_PROVIDERS = [
   "huggingface",
   "lmstudio",
   "opencode",
+  "freellmapi",
+  "9router",
 ]
 
 function ProviderRow({
