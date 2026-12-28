@@ -124,6 +124,14 @@
           "BUN_INSTALL_CACHE_DIR": "{env:WORKDEV_HARNESS_HOME}/.home/cache/bunx",
           "MEMORY_FILE_PATH": "{env:WORKDEV_HARNESS_HOME}/.home/memory/memoria.jsonl"
         }
+      },
+      "spannercg": {
+        "type": "local",
+        "command": ["spannercg", "serve", "--mcp"],
+        "codemode": false,
+        "environment": {
+          "XDG_CONFIG_HOME": "{env:HOME}/.config"
+        }
       }
     }
   }

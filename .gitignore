@@ -32,3 +32,6 @@ skills/.venv/
 
 # Provas locais (scripts e fixtures de teste)
 .proof/
+
+# Grafo de código local do SpannerCG
+.spannercg/

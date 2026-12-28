@@ -21,6 +21,22 @@ install -m 0755 "$H/sandbox/git-wrapper" "$H/.home/bin/git" || {
   exit 1
 }
 export PATH="$H/.home/bin:$H/.bun/bin:$PATH"
+# 0b.1) SpannerCG (Google) — MCP de grafo de código. O wrapper aponta para a
+# instalação global do usuário e usa a config dele (~/.config/spannercg), já que
+# o Harness roda com XDG_CONFIG_HOME=.home/config.
+SPANNERCG_REAL=""
+for candidate in "$HOME/.npm-global/bin/spannercg" /usr/local/bin/spannercg /usr/bin/spannercg; do
+  if [ -x "$candidate" ]; then SPANNERCG_REAL="$candidate"; break; fi
+done
+if [ -n "$SPANNERCG_REAL" ]; then
+  mkdir -p "$H/.home/bin"
+  cat > "$H/.home/bin/spannercg" <<WRAP
+#!/usr/bin/env bash
+export XDG_CONFIG_HOME="\$HOME/.config"
+exec "$SPANNERCG_REAL" "\$@"
+WRAP
+  chmod 0755 "$H/.home/bin/spannercg"
+fi
 if [ ! -x "$SANDBOX_BIN" ] || [ "$SANDBOX_SRC" -nt "$SANDBOX_BIN" ]; then
   if command -v gcc >/dev/null 2>&1; then
     echo "compilando landlock-run…"
