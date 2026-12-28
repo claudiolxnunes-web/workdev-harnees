@@ -78,6 +78,13 @@ type PendingAttachment = {
 
 const modelKey = (m: { providerID: string; id: string }) => `${m.providerID}/${m.id}`
 
+/** Converte a chave "provider/modelo" (como fica nos agents/*.md) num ModelRef do catálogo. */
+function findModelByKey(models: ModelInfo[], key: string | null | undefined): ModelRef | null {
+  if (!key) return null
+  const found = models.find((m) => modelKey(m) === key)
+  return found ? { providerID: found.providerID, id: found.id } : null
+}
+
 function pickDefaultModel(models: ModelInfo[]): ModelRef | null {
   if (models.length === 0) return null
   const saved = localStorage.getItem(MODEL_STORAGE)
@@ -1158,11 +1165,13 @@ function AgentsPane({
   onChanged,
   health,
   onCheckModel,
+  refreshSignal,
 }: {
   models: ModelInfo[]
   onChanged: (name: string, model: string | null) => void
   health: HealthState
   onCheckModel: (key: string, force?: boolean) => void
+  refreshSignal?: number
 }) {
   const [list, setList] = useState<AgentConfigFile[] | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
@@ -1190,7 +1199,7 @@ function AgentsPane({
     return () => {
       cancelled = true
     }
-  }, [reloadToken])
+  }, [reloadToken, refreshSignal])
 
   const current = list?.find((a) => a.name === selected) ?? null
 
@@ -1250,7 +1259,7 @@ function AgentsPane({
         />
       ) : current ? (
         <AgentEditor
-          key={current.name}
+          key={`${current.name}:${current.model ?? ""}`}
           agent={current}
           models={models}
           health={health}
@@ -2091,6 +2100,7 @@ export default function App() {
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [agent, setAgent] = useState<string>(() => localStorage.getItem(AGENT_STORAGE) || "orquestrador")
   const [roleModels, setRoleModels] = useState<Record<string, string>>({})
+  const [agentsPaneReload, setAgentsPaneReload] = useState(0)
   const [roleNote, setRoleNote] = useState("")
   const [fallbacks, setFallbacks] = useState<Record<string, string[]>>({})
   const [fallbackNote, setFallbackNote] = useState<string | null>(null)
@@ -2124,6 +2134,8 @@ export default function App() {
   agentRef.current = agent
   const modelRef = useRef<ModelRef | null>(model)
   modelRef.current = model
+  const modelsRef = useRef<ModelInfo[]>(models)
+  modelsRef.current = models
   const messagesRef = useRef<any[]>(messages)
   messagesRef.current = messages
   const fallbacksRef = useRef<Record<string, string[]>>(fallbacks)
@@ -2303,6 +2315,34 @@ export default function App() {
     [updateHealth],
   )
 
+  // Modelo configurado no arquivo agents/<agente>.md (null se o agente não tem .md ou não define modelo).
+  const configuredAgentModel = async (agentId: string): Promise<ModelRef | null> => {
+    try {
+      const r = await agentConfig.getModel(agentId)
+      return findModelByKey(modelsRef.current, r.model)
+    } catch {
+      return null
+    }
+  }
+
+  // Alinha o seletor do topo e a sessão aberta ao modelo configurado para o agente.
+  const syncCurrentSessionToAgent = async (agentId: string, key?: string | null) => {
+    const ref = key ? findModelByKey(modelsRef.current, key) : await configuredAgentModel(agentId)
+    if (!ref) return
+    setModel(ref)
+    localStorage.setItem(MODEL_STORAGE, modelKey(ref))
+    void checkModel(modelKey(ref))
+    const sid = sessionRef.current
+    if (sid) {
+      fallbackAttemptRef.current[sid] = 0
+      try {
+        await api.setModel(sid, ref)
+      } catch (e) {
+        setError(String(e))
+      }
+    }
+  }
+
   async function loadGit() {
     setGitLoading(true)
     setGitError(null)
@@ -2436,17 +2476,24 @@ export default function App() {
         }
         if (cancelled) return
         setModels(list)
-        const initial = pickDefaultModel(list)
-        setModel(initial)
-        api.sessions().then((s) => !cancelled && setSessions(s)).catch(() => {})
         const agentList = await api.agents().catch(() => [] as AgentInfo[])
         if (cancelled) return
         setAgents(agentList)
-        const savedAgent = localStorage.getItem(AGENT_STORAGE)
-        const chosenAgent =
-          agentList.find((a) => a.id === savedAgent)?.id ??
-          (agentList.some((a) => a.id === "orquestrador") ? "orquestrador" : "build")
+        const chosenAgent = agentList.some((a) => a.id === "orquestrador") ? "orquestrador" : "build"
+        const resolveConfigured = async (agentId: string): Promise<ModelRef | null> => {
+          try {
+            const r = await agentConfig.getModel(agentId)
+            return findModelByKey(list, r.model)
+          } catch {
+            return null
+          }
+        }
+        const agentDefault = await resolveConfigured(chosenAgent)
+        const initial = agentDefault ?? pickDefaultModel(list)
+        setModel(initial)
+        api.sessions().then((s) => !cancelled && setSessions(s)).catch(() => {})
         setAgent(chosenAgent)
+        localStorage.setItem(AGENT_STORAGE, chosenAgent)
         loadDir(projectDir)
 
         const saved = localStorage.getItem(SESSION_STORAGE)
@@ -2456,8 +2503,19 @@ export default function App() {
             if (found?.id && (!found.location?.directory || found.location.directory === projectDir)) {
               if (cancelled) return
               setSessionId(found.id)
-              if (found.model) setModel({ providerID: found.model.providerID, id: found.model.id })
-              if (found.agent) setAgent(found.agent)
+              const foundAgent = found.agent || chosenAgent
+              setAgent(foundAgent)
+              localStorage.setItem(AGENT_STORAGE, foundAgent)
+              const configured = await resolveConfigured(foundAgent)
+              const effective =
+                configured ?? findModelByKey(list, found.model ? modelKey(found.model) : null) ?? initial
+              if (effective) {
+                setModel(effective)
+                localStorage.setItem(MODEL_STORAGE, modelKey(effective))
+                if (configured && (!found.model || modelKey(found.model) !== modelKey(configured))) {
+                  api.setModel(found.id, configured).catch(() => {})
+                }
+              }
               return
             }
           } catch {
@@ -2785,6 +2843,8 @@ export default function App() {
       const r = await agentConfig.setModel(id, key)
       setRoleModels((prev) => ({ ...prev, [id]: r.model ?? "" }))
       setRoleNote("salvo ✓")
+      setAgentsPaneReload((n) => n + 1)
+      if (key && agentRef.current === id) await syncCurrentSessionToAgent(id, key)
     } catch (e) {
       setRoleNote(String(e))
     }
@@ -2797,6 +2857,8 @@ export default function App() {
     if (ROLE_AGENTS.some((r) => r.id === name)) {
       setRoleModels((prev) => ({ ...prev, [name]: model ?? "" }))
     }
+    setAgentsPaneReload((n) => n + 1)
+    if (model && agentRef.current === name) await syncCurrentSessionToAgent(name, model)
   }
 
   // Veredito do revisor (APROVADO/REPROVADO) lido da última resposta da sessão do revisor.
@@ -2957,11 +3019,50 @@ export default function App() {
   }
 
   async function newSession() {
-    if (!model) return
+    const nextAgent = agents.some((a) => a.id === "orquestrador") ? "orquestrador" : agent
+    const configured = await configuredAgentModel(nextAgent)
+    const nextModel = configured ?? model ?? pickDefaultModel(models)
+    if (!nextModel) return
+    setAgent(nextAgent)
+    localStorage.setItem(AGENT_STORAGE, nextAgent)
+    setModel(nextModel)
+    localStorage.setItem(MODEL_STORAGE, modelKey(nextModel))
     try {
-      await newSessionWith(model)
+      await newSessionWith(nextModel, nextAgent)
     } catch (e) {
       setError(String(e))
+    }
+  }
+
+  // Abre uma sessão existente e alinha topo (agente/modelo) ao modelo configurado do agente.
+  async function selectSession(id: string) {
+    setSessionId(id)
+    setFallbackNote(null)
+    try {
+      const info = await api.session(id)
+      if (!info) return
+      const nextAgent = info.agent || agentRef.current
+      if (info.agent) {
+        setAgent(info.agent)
+        localStorage.setItem(AGENT_STORAGE, info.agent)
+      }
+      const configured = await configuredAgentModel(nextAgent)
+      if (configured) {
+        setModel(configured)
+        localStorage.setItem(MODEL_STORAGE, modelKey(configured))
+        void checkModel(modelKey(configured))
+        if (!info.model || modelKey(info.model) !== modelKey(configured)) {
+          await api.setModel(id, configured).catch((e) => setError(String(e)))
+        }
+      } else if (info.model) {
+        const found = findModelByKey(modelsRef.current, modelKey(info.model))
+        if (found) {
+          setModel(found)
+          localStorage.setItem(MODEL_STORAGE, modelKey(found))
+        }
+      }
+    } catch {
+      // Se a sessão sumiu, o effect de mensagens já trata o erro.
     }
   }
 
@@ -3001,6 +3102,18 @@ export default function App() {
         setError(String(e))
       }
     }
+    // O mesmo modelo vale para a função: agentes com arquivo .md gravam lá também.
+    try {
+      await agentConfig.getModel(agent)
+      await agentConfig.setModel(agent, key)
+      if (ROLE_AGENTS.some((r) => r.id === agent)) {
+        setRoleModels((prev) => ({ ...prev, [agent]: key }))
+      }
+      setAgentsPaneReload((n) => n + 1)
+      api.agents().then(setAgents).catch(() => {})
+    } catch {
+      // Agente embutido (ex.: build/plan) não tem .md: a escolha vale só para a sessão.
+    }
   }
 
   async function replyPermission(targetSession: string, id: string, decision: "once" | "always" | "reject") {
@@ -3017,13 +3130,20 @@ export default function App() {
     setAgent(next)
     setFallbackNote(null)
     localStorage.setItem(AGENT_STORAGE, next)
+    const configured = await configuredAgentModel(next)
     if (sessionId) {
       fallbackAttemptRef.current[sessionId] = 0
       try {
         await api.switchAgent(sessionId, next)
+        if (configured) await api.setModel(sessionId, configured)
       } catch (e) {
         setError(String(e))
       }
+    }
+    if (configured) {
+      setModel(configured)
+      localStorage.setItem(MODEL_STORAGE, modelKey(configured))
+      void checkModel(modelKey(configured))
     }
   }
 
@@ -3104,10 +3224,18 @@ export default function App() {
     try {
       const [list] = await Promise.all([api.models(), api.agents().then(setAgents)])
       setModels(list)
-      const nextModel = pickDefaultModel(list)
+      const nextAgent = agents.some((a) => a.id === "orquestrador") ? "orquestrador" : agent
+      let configured: ModelRef | null = null
+      try {
+        configured = findModelByKey(list, (await agentConfig.getModel(nextAgent)).model)
+      } catch {}
+      const nextModel = configured ?? pickDefaultModel(list)
       if (nextModel) {
+        setAgent(nextAgent)
+        localStorage.setItem(AGENT_STORAGE, nextAgent)
         setModel(nextModel)
-        await newSessionWith(nextModel)
+        localStorage.setItem(MODEL_STORAGE, modelKey(nextModel))
+        await newSessionWith(nextModel, nextAgent)
       } else {
         setError("O workspace selecionado não tem modelos disponíveis.")
       }
@@ -3161,7 +3289,7 @@ export default function App() {
             <button
               key={s.id}
               className={`session ${s.id === sessionId ? "active" : ""}`}
-              onClick={() => setSessionId(s.id)}
+              onClick={() => void selectSession(s.id)}
             >
               <span className="session-title">
                 {s.parentID ? "↳ " : ""}
@@ -3255,10 +3383,11 @@ export default function App() {
               value={model ? modelKey(model) : ""}
               onChange={(e) => changeModel(e.target.value)}
               title={
-                model
-                  ? health.models[modelKey(model)]?.error ??
-                    (health.models[modelKey(model)]?.status === "ok" ? "Modelo respondeu no teste" : undefined)
-                  : undefined
+                (model ? health.models[modelKey(model)]?.error : undefined) ??
+                (model && health.models[modelKey(model)]?.status === "ok"
+                  ? "Modelo respondeu no teste"
+                  : undefined) ??
+                `Modelo do agente ${agent} — alterar aqui também atualiza o "Modelo por função" e a aba Agentes`
               }
             >
               {[...groups.entries()].map(([provider, list]) => (
@@ -3275,7 +3404,7 @@ export default function App() {
               className="agent-switch"
               role="group"
               aria-label="Agente da sessão"
-              title="Agente desta sessão; o modelo de cada função fica em 'Modelo por função' na barra lateral"
+              title="Agente desta sessão — o modelo dele vem de 'Modelo por função' (agents/<agente>.md) e aparece no seletor ao lado"
             >
               {agentOptions.map((a) => {
                 const label =
@@ -3827,7 +3956,7 @@ export default function App() {
                     active={active}
                     childrenOf={childrenOf}
                     currentId={sessionId}
-                    onSelect={setSessionId}
+                    onSelect={(id) => void selectSession(id)}
                     verdicts={verdicts}
                   />
                   {subagents.length === 0 && (
@@ -3844,7 +3973,7 @@ export default function App() {
                     childrenOf={childrenOf}
                     depth={0}
                     currentId={sessionId}
-                    onSelect={setSessionId}
+                    onSelect={(id) => void selectSession(id)}
                     verdicts={verdicts}
                   />
                   {subagents.length === 0 && (
@@ -3871,6 +4000,7 @@ export default function App() {
             onChanged={refreshAgentsAfterEdit}
             health={health}
             onCheckModel={checkModel}
+            refreshSignal={agentsPaneReload}
           />
         ) : rightTab === "providers" ? (
           <ProvidersPane
