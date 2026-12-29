@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   agentConfig,
   api,
+  cline,
   files,
   git,
   preview,
@@ -12,6 +13,7 @@ import {
   type AgentConfigFile,
   type AgentInfo,
   type AgentPermission,
+  type ClineChatInfo,
   type CommandInfo,
   type FsEntry,
   type FsFile,
@@ -51,6 +53,9 @@ const ROLE_AGENTS: { id: string; label: string }[] = [
 // O preview é servido numa origem própria (porta 8790), separada do app (5273).
 const PREVIEW_ORIGIN = "http://127.0.0.1:8790"
 const MAX_ATTACH_BYTES = 20 * 1024 * 1024
+// Conversas do Cline vivem num id próprio ("cline:<id>") e são servidas pelo preview.
+const CLINE_PREFIX = "cline:"
+const isClineSession = (id?: string | null): id is string => !!id && id.startsWith(CLINE_PREFIX)
 
 type Capabilities = {
   skills: SkillInfo[]
@@ -2066,6 +2071,7 @@ export default function App() {
   const [models, setModels] = useState<ModelInfo[]>([])
   const [model, setModel] = useState<ModelRef | null>(null)
   const [sessions, setSessions] = useState<SessionInfo[]>([])
+  const [clineChats, setClineChats] = useState<ClineChatInfo[]>([])
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [messages, setMessages] = useState<any[]>([])
   const [permissions, setPermissions] = useState<PermissionRequest[]>([])
@@ -2152,10 +2158,52 @@ export default function App() {
   const healthRef = useRef(health)
   healthRef.current = health
   const testingModelsRef = useRef<Set<string>>(new Set())
+  const clinePollRef = useRef<{ timer: number | null; gen: number; chat: string | null }>({
+    timer: null,
+    gen: 0,
+    chat: null,
+  })
 
   const refreshSessions = useCallback(() => {
     api.sessions().then(setSessions).catch(() => {})
+    cline.chats().then(setClineChats).catch(() => {})
   }, [])
+  const stopClinePoll = useCallback(() => {
+    if (clinePollRef.current.timer) window.clearTimeout(clinePollRef.current.timer)
+    clinePollRef.current.timer = null
+    clinePollRef.current.gen++
+    clinePollRef.current.chat = null
+  }, [])
+  const pollCline = useCallback(
+    (chatId: string) => {
+      stopClinePoll()
+      const gen = ++clinePollRef.current.gen
+      clinePollRef.current.chat = chatId
+      const tick = async () => {
+        if (clinePollRef.current.gen !== gen) return
+        const sid = CLINE_PREFIX + chatId
+        try {
+          const res = await cline.messages(chatId)
+          if (clinePollRef.current.gen !== gen) return
+          if (sessionRef.current === sid) {
+            setMessages(res.messages)
+            setRunning(res.running)
+          }
+          if (res.running) {
+            clinePollRef.current.timer = window.setTimeout(tick, 450)
+          } else if (sessionRef.current === sid) {
+            setRunning(false)
+            refreshSessions()
+          }
+        } catch {
+          if (clinePollRef.current.gen !== gen) return
+          clinePollRef.current.timer = window.setTimeout(tick, 1200)
+        }
+      }
+      void tick()
+    },
+    [stopClinePoll, refreshSessions],
+  )
   const refreshActive = useCallback(async () => {
     try {
       const act = await api.active()
@@ -2479,6 +2527,9 @@ export default function App() {
         const agentList = await api.agents().catch(() => [] as AgentInfo[])
         if (cancelled) return
         setAgents(agentList)
+        const clineList = await cline.chats().catch(() => [] as ClineChatInfo[])
+        if (cancelled) return
+        setClineChats(clineList)
         const chosenAgent = agentList.some((a) => a.id === "orquestrador") ? "orquestrador" : "build"
         const resolveConfigured = async (agentId: string): Promise<ModelRef | null> => {
           try {
@@ -2497,7 +2548,17 @@ export default function App() {
         loadDir(projectDir)
 
         const saved = localStorage.getItem(SESSION_STORAGE)
-        if (saved) {
+        if (saved && isClineSession(saved)) {
+          const chatId = saved.slice(CLINE_PREFIX.length)
+          if (clineList.some((c) => c.id === chatId && c.cwd === projectDir)) {
+            if (cancelled) return
+            setSessionId(saved)
+            setAgent("cline")
+            localStorage.setItem(AGENT_STORAGE, "cline")
+            return
+          }
+          localStorage.removeItem(SESSION_STORAGE)
+        } else if (saved) {
           try {
             const found = await api.session(saved)
             if (found?.id && (!found.location?.directory || found.location.directory === projectDir)) {
@@ -2539,6 +2600,27 @@ export default function App() {
     setLive(null)
     setActivity("")
     let cancelled = false
+    if (isClineSession(sessionId)) {
+      stopClinePoll()
+      setPermissions([])
+      setChildPerms([])
+      setAgent("cline")
+      localStorage.setItem(AGENT_STORAGE, "cline")
+      const chatId = sessionId.slice(CLINE_PREFIX.length)
+      cline
+        .messages(chatId)
+        .then((res) => {
+          if (cancelled) return
+          setMessages(res.messages)
+          setRunning(res.running)
+          if (res.running) pollCline(chatId)
+        })
+        .catch((e) => !cancelled && setError(String(e)))
+      return () => {
+        cancelled = true
+        stopClinePoll()
+      }
+    }
     ;(async () => {
       try {
         const [msgs, perms] = await Promise.all([api.messages(sessionId), api.permissions(sessionId)])
@@ -2555,7 +2637,7 @@ export default function App() {
     return () => {
       cancelled = true
     }
-  }, [sessionId])
+  }, [sessionId, pollCline, stopClinePoll])
 
   const scheduleRefresh = useCallback(() => {
     if (refreshTimer.current) return
@@ -2916,6 +2998,30 @@ export default function App() {
     () => messages.filter((m) => m.type === "user" || m.type === "assistant"),
     [messages],
   )
+  const onCline = isClineSession(sessionId)
+  const clineChat = useMemo(
+    () =>
+      sessionId && isClineSession(sessionId)
+        ? clineChats.find((c) => c.id === sessionId.slice(CLINE_PREFIX.length)) ?? null
+        : null,
+    [clineChats, sessionId],
+  )
+  const sidebarSessions = useMemo(() => {
+    const clineRows: SessionInfo[] = clineChats
+      .filter((c) => c.cwd === projectDir)
+      .map((c) => ({
+        id: CLINE_PREFIX + c.id,
+        agent: "cline",
+        title: c.title || "(sem título)",
+        model: { providerID: c.provider || "cline", id: c.model || "" },
+        time: { created: c.createdAt, updated: c.updatedAt },
+        location: { directory: c.cwd },
+      }))
+    return [...sessions, ...clineRows].sort(
+      (a, b) =>
+        (b.time?.updated ?? b.time?.created ?? 0) - (a.time?.updated ?? a.time?.created ?? 0),
+    )
+  }, [sessions, clineChats, projectDir])
   const agentOptions = useMemo(() => {
     const list = agents.filter(
       (a) =>
@@ -2923,7 +3029,14 @@ export default function App() {
         a.id === "revisor",
     )
     if (agent && !list.some((a) => a.id === agent)) list.push({ id: agent, mode: "primary" })
-    const order = ["orquestrador", "build", "revisor", "plan"]
+    if (!list.some((a) => a.id === "cline")) {
+      list.push({
+        id: "cline",
+        mode: "primary",
+        description: "Cline — agente de programação autônomo (CLI do Cline) rodando no projeto",
+      } as AgentInfo)
+    }
+    const order = ["orquestrador", "cline", "build", "revisor", "plan"]
     return [...list].sort((a, b) => {
       const ia = order.indexOf(a.id)
       const ib = order.indexOf(b.id)
@@ -2971,6 +3084,13 @@ export default function App() {
     try {
       const label = text || pending.map((p) => p.file.name).join(", ")
       await git.checkpoint(projectDir, `antes: ${shortValue(label, 70)}`).catch(() => null)
+      if (isClineSession(sid)) {
+        const chatId = sid.slice(CLINE_PREFIX.length)
+        await cline.prompt(chatId, text, attached)
+        setRunning(true)
+        pollCline(chatId)
+        return
+      }
       await api.prompt(sid, text, attached)
       setRunning(true)
       scheduleRefresh()
@@ -3019,6 +3139,18 @@ export default function App() {
   }
 
   async function newSession() {
+    if (agent === "cline" || isClineSession(sessionId)) {
+      try {
+        const { chat } = await cline.create(projectDir)
+        setClineChats((prev) => [chat, ...prev.filter((c) => c.id !== chat.id)])
+        setAgent("cline")
+        localStorage.setItem(AGENT_STORAGE, "cline")
+        await selectSession(CLINE_PREFIX + chat.id)
+      } catch (e) {
+        setError(String(e))
+      }
+      return
+    }
     const nextAgent = agents.some((a) => a.id === "orquestrador") ? "orquestrador" : agent
     const configured = await configuredAgentModel(nextAgent)
     const nextModel = configured ?? model ?? pickDefaultModel(models)
@@ -3038,6 +3170,11 @@ export default function App() {
   async function selectSession(id: string) {
     setSessionId(id)
     setFallbackNote(null)
+    if (isClineSession(id)) {
+      setAgent("cline")
+      localStorage.setItem(AGENT_STORAGE, "cline")
+      return
+    }
     try {
       const info = await api.session(id)
       if (!info) return
@@ -3068,6 +3205,16 @@ export default function App() {
 
   async function stopRun() {
     if (!sessionId) return
+    if (isClineSession(sessionId)) {
+      stopClinePoll()
+      try {
+        await cline.interrupt(sessionId.slice(CLINE_PREFIX.length))
+      } catch (e) {
+        setError(String(e))
+      }
+      setRunning(false)
+      return
+    }
     try {
       const act = await api.active()
       const ids = new Set<string>([sessionId])
@@ -3087,6 +3234,7 @@ export default function App() {
   }
 
   async function changeModel(key: string) {
+    if (isClineSession(sessionId)) return
     const found = models.find((m) => modelKey(m) === key)
     if (!found) return
     const next: ModelRef = { providerID: found.providerID, id: found.id }
@@ -3127,6 +3275,27 @@ export default function App() {
   }
 
   async function changeAgent(next: string) {
+    if (next === "cline") {
+      await openClineChat()
+      return
+    }
+    if (isClineSession(sessionId)) {
+      setAgent(next)
+      setFallbackNote(null)
+      localStorage.setItem(AGENT_STORAGE, next)
+      const configured = await configuredAgentModel(next)
+      const nextModel = configured ?? model ?? pickDefaultModel(models)
+      if (nextModel) {
+        setModel(nextModel)
+        localStorage.setItem(MODEL_STORAGE, modelKey(nextModel))
+        try {
+          await newSessionWith(nextModel, next)
+        } catch (e) {
+          setError(String(e))
+        }
+      }
+      return
+    }
     setAgent(next)
     setFallbackNote(null)
     localStorage.setItem(AGENT_STORAGE, next)
@@ -3144,6 +3313,29 @@ export default function App() {
       setModel(configured)
       localStorage.setItem(MODEL_STORAGE, modelKey(configured))
       void checkModel(modelKey(configured))
+    }
+  }
+
+  // Abre a conversa do Cline no projeto atual (reaproveita a mais recente) ou cria uma nova.
+  async function openClineChat() {
+    setFallbackNote(null)
+    try {
+      const list = await cline.chats().catch(() => clineChats)
+      setClineChats(list)
+      const existing = list.find((c) => c.cwd === projectDir)
+      if (existing) {
+        setAgent("cline")
+        localStorage.setItem(AGENT_STORAGE, "cline")
+        await selectSession(CLINE_PREFIX + existing.id)
+        return
+      }
+      const { chat } = await cline.create(projectDir)
+      setClineChats((prev) => [chat, ...prev.filter((c) => c.id !== chat.id)])
+      setAgent("cline")
+      localStorage.setItem(AGENT_STORAGE, "cline")
+      await selectSession(CLINE_PREFIX + chat.id)
+    } catch (e) {
+      setError(String(e))
     }
   }
 
@@ -3285,7 +3477,7 @@ export default function App() {
           + Nova sessão
         </button>
         <div className="session-list">
-          {sessions.map((s) => (
+          {sidebarSessions.map((s) => (
             <button
               key={s.id}
               className={`session ${s.id === sessionId ? "active" : ""}`}
@@ -3378,28 +3570,37 @@ export default function App() {
         <header className="topbar">
           <div className="topbar-title">Chat</div>
           <div className="topbar-right">
-            <select
-              className="model-select"
-              value={model ? modelKey(model) : ""}
-              onChange={(e) => changeModel(e.target.value)}
-              title={
-                (model ? health.models[modelKey(model)]?.error : undefined) ??
-                (model && health.models[modelKey(model)]?.status === "ok"
-                  ? "Modelo respondeu no teste"
-                  : undefined) ??
-                `Modelo do agente ${agent} — alterar aqui também atualiza o "Modelo por função" e a aba Agentes`
-              }
-            >
-              {[...groups.entries()].map(([provider, list]) => (
-                <optgroup key={provider} label={providerOptionLabel(provider, health)}>
-                  {list.map((m) => (
-                    <option key={modelKey(m)} value={modelKey(m)} title={health.models[modelKey(m)]?.error}>
-                      {modelOptionLabel(m, health)}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
+            {onCline ? (
+              <span
+                className="cline-badge"
+                title="O provedor e o modelo do Cline vêm do CLI (cline auth) — veja em Capacidades ou em .home/cline/data/settings"
+              >
+                Cline{clineChat ? ` · ${clineChat.provider}/${clineChat.model}` : ""}
+              </span>
+            ) : (
+              <select
+                className="model-select"
+                value={model ? modelKey(model) : ""}
+                onChange={(e) => changeModel(e.target.value)}
+                title={
+                  (model ? health.models[modelKey(model)]?.error : undefined) ??
+                  (model && health.models[modelKey(model)]?.status === "ok"
+                    ? "Modelo respondeu no teste"
+                    : undefined) ??
+                  `Modelo do agente ${agent} — alterar aqui também atualiza o "Modelo por função" e a aba Agentes`
+                }
+              >
+                {[...groups.entries()].map(([provider, list]) => (
+                  <optgroup key={provider} label={providerOptionLabel(provider, health)}>
+                    {list.map((m) => (
+                      <option key={modelKey(m)} value={modelKey(m)} title={health.models[modelKey(m)]?.error}>
+                        {modelOptionLabel(m, health)}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            )}
             <div
               className="agent-switch"
               role="group"
@@ -3410,6 +3611,8 @@ export default function App() {
                 const label =
                   a.id === "orquestrador"
                     ? "Orquestrador"
+                    : a.id === "cline"
+                      ? "Cline"
                     : a.id === "build"
                       ? "Build"
                       : a.id === "revisor"
@@ -3451,11 +3654,23 @@ export default function App() {
         <div className="messages">
           {visibleMessages.length === 0 && (
             <div className="empty-chat">
-              <h2>Bora construir</h2>
-              <p>
-                Peça uma mudança no projeto <code>{projectDir.split("/").slice(-2).join("/")}</code>. O preview à
-                direita atualiza sozinho.
-              </p>
+              {onCline ? (
+                <>
+                  <h2>Cline</h2>
+                  <p>
+                    Agente autônomo do Cline CLI, isolado no projeto. As mensagens rodam uma por vez; o provedor
+                    e a chave vêm da configuração do Cline (<code>cline auth</code>).
+                  </p>
+                </>
+              ) : (
+                <>
+                  <h2>Bora construir</h2>
+                  <p>
+                    Peça uma mudança no projeto <code>{projectDir.split("/").slice(-2).join("/")}</code>. O preview à
+                    direita atualiza sozinho.
+                  </p>
+                </>
+              )}
             </div>
           )}
           {visibleMessages.map((m) =>

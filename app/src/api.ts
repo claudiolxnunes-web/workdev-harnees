@@ -280,6 +280,41 @@ export const preview = {
   stop: () => request<PreviewStatus>("/preview/stop", { method: "POST", body: JSON.stringify({}) }),
 }
 
+export type ClineConfig = { configured: boolean; provider: string; model: string; baseUrl: string }
+export type ClineChatInfo = {
+  id: string
+  title: string
+  cwd: string
+  provider: string
+  model: string
+  createdAt: number
+  updatedAt: number
+  running: boolean
+}
+export type ClineChatMessages = { messages: any[]; running: boolean }
+
+export const cline = {
+  config: () => request<ClineConfig>("/preview/cline/config"),
+  chats: async () => (await request<{ chats: ClineChatInfo[] }>("/preview/cline/chats")).chats,
+  create: (cwd: string, title?: string) =>
+    request<{ chat: ClineChatInfo }>("/preview/cline/chats", {
+      method: "POST",
+      body: JSON.stringify({ cwd, title }),
+    }),
+  messages: (session: string) =>
+    request<ClineChatMessages>(`/preview/cline/messages?session=${encodeURIComponent(session)}`),
+  prompt: (session: string, text: string, files?: PromptFile[]) =>
+    request<{ ok: boolean }>("/preview/cline/prompt", {
+      method: "POST",
+      body: JSON.stringify({ session, text, files }),
+    }),
+  interrupt: (session: string) =>
+    request<{ ok: boolean }>("/preview/cline/interrupt", {
+      method: "POST",
+      body: JSON.stringify({ session }),
+    }),
+}
+
 export const projects = {
   list: (path: string) => request<FsListing>(`/preview/projects/list?path=${encodeURIComponent(path)}`),
 }

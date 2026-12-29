@@ -623,6 +623,7 @@ static void supervise(pid_t child, int lfd) {
 int main(int argc, char **argv) {
   char *root = NULL, *shell = NULL, *command = NULL;
   char **exec_argv = NULL;
+  int cline_access = 0;
   int i = 1;
   if (argc >= 2 && strcmp(argv[1], "-c") == 0) {
     if (argc < 3) {
@@ -638,6 +639,8 @@ int main(int argc, char **argv) {
     for (i = 1; i < argc; i++) {
       if (strcmp(argv[i], "--root") == 0 && i + 1 < argc) {
         root = strdup(argv[++i]);
+      } else if (strcmp(argv[i], "--cline") == 0) {
+        cline_access = 1;
       } else if (strcmp(argv[i], "--") == 0) {
         exec_argv = &argv[++i];
         break;
@@ -695,6 +698,11 @@ int main(int argc, char **argv) {
   }
 
   char sandbox_home[PATH_MAX], sandbox_tmp[PATH_MAX], bun_dir[PATH_MAX];
+  char cline_dir[PATH_MAX] = "", cline_data[PATH_MAX] = "";
+  if (cline_access && harness[0]) {
+    snprintf(cline_dir, sizeof(cline_dir), "%s/.home/cline", harness);
+    snprintf(cline_data, sizeof(cline_data), "%s/.home/cline/data", harness);
+  }
   snprintf(sandbox_home, sizeof(sandbox_home),
            "%s/node_modules/.cache/workdev-home", realroot);
   snprintf(sandbox_tmp, sizeof(sandbox_tmp),
@@ -744,6 +752,12 @@ int main(int argc, char **argv) {
   if (harness[0]) snprintf(skills_dir, sizeof(skills_dir), "%s/skills", harness);
   if (skills_dir[0] && is_dir(skills_dir))
     add_rule(ruleset, skills_dir, DIR_RO_RIGHTS, handled);
+  /* Opcional (--cline): CLI do Cline lê sua instalação e grava apenas o estado
+   * em .home/cline/data. Sem a flag, nada disso é acessível. */
+  if (cline_dir[0] && is_dir(cline_dir))
+    add_rule(ruleset, cline_dir, DIR_RO_RIGHTS, handled);
+  if (cline_data[0] && is_dir(cline_data))
+    add_rule(ruleset, cline_data, handled, handled);
   int pr = add_rule(ruleset, realroot, handled, handled);
   if (pr != 0) {
     fprintf(stderr, "landlock-run: não consegui liberar o projeto %s\n",
@@ -757,6 +771,17 @@ int main(int argc, char **argv) {
     fprintf(stderr, "landlock-run: sem memória\n");
     close(ruleset);
     return 5;
+  }
+  if (cline_access) {
+    size_t en = 0;
+    while (env[en]) en++;
+    char **env2 = realloc(env, (en + 3) * sizeof(char *));
+    if (env2) {
+      env = env2;
+      env[en++] = strdup("CLINE_TRUST_WORKSPACE=1");
+      env[en++] = strdup("CLINE_LOG_ENABLED=0");
+      env[en] = NULL;
+    }
   }
 
   int sv[2];

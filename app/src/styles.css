@@ -231,6 +231,19 @@ pre {
   outline: none;
 }
 
+.cline-badge {
+  font-size: 12px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  white-space: nowrap;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .dot {
   width: 8px;
   height: 8px;

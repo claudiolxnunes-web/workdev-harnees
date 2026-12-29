@@ -25,6 +25,16 @@ import {
 } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path"
+import {
+  chatMessages,
+  clineConfig,
+  createChat,
+  getUpload,
+  interruptChat,
+  killAll as killAllCline,
+  listChats,
+  promptChat,
+} from "./cline"
 
 const PORT = Number(process.env.PREVIEW_PORT ?? 8790)
 const TOKEN = process.env.PREVIEW_TOKEN ?? ""
@@ -1169,6 +1179,57 @@ const server = Bun.serve({
         return json({ ok: false, error: "fila local fora do ar (porta 8791)" }, 503)
       }
     }
+    if (url.pathname === "/cline/config" && req.method === "GET") {
+      return json(clineConfig())
+    }
+    if (url.pathname === "/cline/chats" && req.method === "GET") {
+      return json({ chats: listChats() })
+    }
+    if (url.pathname === "/cline/chats" && req.method === "POST") {
+      try {
+        const body = (await req.json().catch(() => ({}))) as { cwd?: string; title?: string }
+        const cwd = ensureAllowed(body.cwd || projectRoot)
+        if (!statSync(cwd).isDirectory()) throw new Error("Caminho do projeto inválido.")
+        return json({ chat: createChat(cwd, body.title) }, 201)
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/cline/messages" && req.method === "GET") {
+      const res = chatMessages(url.searchParams.get("session") || "")
+      if (!res) return json({ error: "Conversa do Cline não encontrada." }, 404)
+      return json(res)
+    }
+    if (url.pathname === "/cline/prompt" && req.method === "POST") {
+      try {
+        const body = (await req.json().catch(() => ({}))) as {
+          session?: string
+          text?: string
+          files?: { name?: string; uri?: string }[]
+        }
+        if (!body.session) return json({ error: "Informe { session, text }." }, 400)
+        await promptChat(body.session, String(body.text ?? ""), Array.isArray(body.files) ? body.files : [])
+        return json({ ok: true })
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/cline/interrupt" && req.method === "POST") {
+      try {
+        const body = (await req.json().catch(() => ({}))) as { session?: string }
+        if (!body.session) return json({ error: "Informe { session }." }, 400)
+        return json({ ok: interruptChat(body.session) })
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/cline/upload" && req.method === "GET") {
+      const got = getUpload(url.searchParams.get("chat") || "", url.searchParams.get("name") || "")
+      if (!got) return new Response("Anexo não encontrado.", { status: 404 })
+      return new Response(got.data, {
+        headers: { "content-type": got.type, "cache-control": "no-store", "x-content-type-options": "nosniff" },
+      })
+    }
     if (url.pathname === "/git/status") {
       try {
         return json(gitStatus(url.searchParams.get("dir")))
@@ -1239,10 +1300,12 @@ const server = Bun.serve({
 console.log(`preview manager on http://127.0.0.1:${server.port}`)
 
 process.on("SIGTERM", () => {
+  killAllCline()
   stop()
   process.exit(0)
 })
 process.on("SIGINT", () => {
+  killAllCline()
   stop()
   process.exit(0)
 })
