@@ -321,6 +321,45 @@ export const cline = {
     }),
 }
 
+export type LocalModelInfo = { id: string; name?: string }
+export type LocalChatInfo = {
+  id: string
+  title: string
+  cwd: string
+  model: string
+  createdAt: number
+  updatedAt: number
+  running: boolean
+}
+export type LocalChatMessages = { messages: any[]; running: boolean }
+
+export const local = {
+  models: async () => (await request<{ models: LocalModelInfo[] }>("/preview/local/models")).models,
+  chats: async () => (await request<{ chats: LocalChatInfo[] }>("/preview/local/chats")).chats,
+  create: (cwd: string, model?: string, title?: string) =>
+    request<{ chat: LocalChatInfo }>("/preview/local/chats", {
+      method: "POST",
+      body: JSON.stringify({ cwd, model, title }),
+    }),
+  messages: (session: string) =>
+    request<LocalChatMessages>(`/preview/local/messages?session=${encodeURIComponent(session)}`),
+  prompt: (session: string, text: string, files?: PromptFile[]) =>
+    request<{ ok: boolean }>("/preview/local/prompt", {
+      method: "POST",
+      body: JSON.stringify({ session, text, files }),
+    }),
+  interrupt: (session: string) =>
+    request<{ ok: boolean }>("/preview/local/interrupt", {
+      method: "POST",
+      body: JSON.stringify({ session }),
+    }),
+  setModel: (session: string, model: string) =>
+    request<{ ok: boolean }>("/preview/local/model", {
+      method: "POST",
+      body: JSON.stringify({ session, model }),
+    }),
+}
+
 export const projects = {
   list: (path: string) => request<FsListing>(`/preview/projects/list?path=${encodeURIComponent(path)}`),
 }

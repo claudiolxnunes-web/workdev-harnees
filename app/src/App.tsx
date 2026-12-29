@@ -3,6 +3,7 @@ import {
   agentConfig,
   api,
   cline,
+  local,
   files,
   git,
   preview,
@@ -15,6 +16,8 @@ import {
   type AgentPermission,
   type ClineChatInfo,
   type CommandInfo,
+  type LocalChatInfo,
+  type LocalModelInfo,
   type FsEntry,
   type FsFile,
   type FsListing,
@@ -55,7 +58,11 @@ const PREVIEW_ORIGIN = "http://127.0.0.1:8790"
 const MAX_ATTACH_BYTES = 20 * 1024 * 1024
 // Conversas do Cline vivem num id próprio ("cline:<id>") e são servidas pelo preview.
 const CLINE_PREFIX = "cline:"
-const isClineSession = (id?: string | null): id is string => !!id && id.startsWith(CLINE_PREFIX)
+const isClineSession = (id?: string | null): boolean => !!id && id.startsWith(CLINE_PREFIX)
+// Conversa direta com modelo local (botão "Local"): id próprio ("local:<id>"),
+// separada dos agentes do motor — fala direto com a fila local (8791).
+const LOCAL_PREFIX = "local:"
+const isLocalSession = (id?: string | null): boolean => !!id && id.startsWith(LOCAL_PREFIX)
 
 type Capabilities = {
   skills: SkillInfo[]
@@ -2072,6 +2079,8 @@ export default function App() {
   const [model, setModel] = useState<ModelRef | null>(null)
   const [sessions, setSessions] = useState<SessionInfo[]>([])
   const [clineChats, setClineChats] = useState<ClineChatInfo[]>([])
+  const [localChats, setLocalChats] = useState<LocalChatInfo[]>([])
+  const [localModels, setLocalModels] = useState<LocalModelInfo[]>([])
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [messages, setMessages] = useState<any[]>([])
   const [permissions, setPermissions] = useState<PermissionRequest[]>([])
@@ -2166,10 +2175,16 @@ export default function App() {
     gen: 0,
     chat: null,
   })
+  const localPollRef = useRef<{ timer: number | null; gen: number; chat: string | null }>({
+    timer: null,
+    gen: 0,
+    chat: null,
+  })
 
   const refreshSessions = useCallback(() => {
     api.sessions().then(setSessions).catch(() => {})
     cline.chats().then(setClineChats).catch(() => {})
+    local.chats().then(setLocalChats).catch(() => {})
   }, [])
   const stopClinePoll = useCallback(() => {
     if (clinePollRef.current.timer) window.clearTimeout(clinePollRef.current.timer)
@@ -2206,6 +2221,42 @@ export default function App() {
       void tick()
     },
     [stopClinePoll, refreshSessions],
+  )
+  const stopLocalPoll = useCallback(() => {
+    if (localPollRef.current.timer) window.clearTimeout(localPollRef.current.timer)
+    localPollRef.current.timer = null
+    localPollRef.current.gen++
+    localPollRef.current.chat = null
+  }, [])
+  const pollLocal = useCallback(
+    (chatId: string) => {
+      stopLocalPoll()
+      const gen = ++localPollRef.current.gen
+      localPollRef.current.chat = chatId
+      const tick = async () => {
+        if (localPollRef.current.gen !== gen) return
+        const sid = LOCAL_PREFIX + chatId
+        try {
+          const res = await local.messages(chatId)
+          if (localPollRef.current.gen !== gen) return
+          if (sessionRef.current === sid) {
+            setMessages(res.messages)
+            setRunning(res.running)
+          }
+          if (res.running) {
+            localPollRef.current.timer = window.setTimeout(tick, 450)
+          } else if (sessionRef.current === sid) {
+            setRunning(false)
+            refreshSessions()
+          }
+        } catch {
+          if (localPollRef.current.gen !== gen) return
+          localPollRef.current.timer = window.setTimeout(tick, 1200)
+        }
+      }
+      void tick()
+    },
+    [stopLocalPoll, refreshSessions],
   )
   const refreshActive = useCallback(async () => {
     try {
@@ -2384,7 +2435,7 @@ export default function App() {
     localStorage.setItem(MODEL_STORAGE, modelKey(ref))
     void checkModel(modelKey(ref))
     const sid = sessionRef.current
-    if (sid) {
+    if (sid && !isClineSession(sid) && !isLocalSession(sid)) {
       fallbackAttemptRef.current[sid] = 0
       try {
         await api.setModel(sid, ref)
@@ -2553,6 +2604,10 @@ export default function App() {
         const clineList = await cline.chats().catch(() => [] as ClineChatInfo[])
         if (cancelled) return
         setClineChats(clineList)
+        const localList = await local.chats().catch(() => [] as LocalChatInfo[])
+        if (cancelled) return
+        setLocalChats(localList)
+        local.models().then((m) => !cancelled && setLocalModels(m)).catch(() => {})
         const chosenAgent = agentList.some((a) => a.id === "orquestrador") ? "orquestrador" : "build"
         const resolveConfigured = async (agentId: string): Promise<ModelRef | null> => {
           try {
@@ -2578,6 +2633,16 @@ export default function App() {
             setSessionId(saved)
             setAgent("cline")
             localStorage.setItem(AGENT_STORAGE, "cline")
+            return
+          }
+          localStorage.removeItem(SESSION_STORAGE)
+        } else if (saved && isLocalSession(saved)) {
+          const chatId = saved.slice(LOCAL_PREFIX.length)
+          if (localList.some((c) => c.id === chatId && c.cwd === projectDir)) {
+            if (cancelled) return
+            setSessionId(saved)
+            setAgent("local")
+            localStorage.setItem(AGENT_STORAGE, "local")
             return
           }
           localStorage.removeItem(SESSION_STORAGE)
@@ -2644,6 +2709,27 @@ export default function App() {
         stopClinePoll()
       }
     }
+    if (isLocalSession(sessionId)) {
+      stopLocalPoll()
+      setPermissions([])
+      setChildPerms([])
+      setAgent("local")
+      localStorage.setItem(AGENT_STORAGE, "local")
+      const chatId = sessionId.slice(LOCAL_PREFIX.length)
+      local
+        .messages(chatId)
+        .then((res) => {
+          if (cancelled) return
+          setMessages(res.messages)
+          setRunning(res.running)
+          if (res.running) pollLocal(chatId)
+        })
+        .catch((e) => !cancelled && setError(String(e)))
+      return () => {
+        cancelled = true
+        stopLocalPoll()
+      }
+    }
     ;(async () => {
       try {
         const [msgs, perms] = await Promise.all([api.messages(sessionId), api.permissions(sessionId)])
@@ -2660,7 +2746,7 @@ export default function App() {
     return () => {
       cancelled = true
     }
-  }, [sessionId, pollCline, stopClinePoll])
+  }, [sessionId, pollCline, stopClinePoll, pollLocal, stopLocalPoll])
 
   const scheduleRefresh = useCallback(() => {
     if (refreshTimer.current) return
@@ -3022,6 +3108,14 @@ export default function App() {
     [messages],
   )
   const onCline = isClineSession(sessionId)
+  const onLocal = isLocalSession(sessionId)
+  const localChat = useMemo(
+    () =>
+      sessionId && isLocalSession(sessionId)
+        ? localChats.find((c) => c.id === sessionId.slice(LOCAL_PREFIX.length)) ?? null
+        : null,
+    [localChats, sessionId],
+  )
   const clineChat = useMemo(
     () =>
       sessionId && isClineSession(sessionId)
@@ -3040,11 +3134,21 @@ export default function App() {
         time: { created: c.createdAt, updated: c.updatedAt },
         location: { directory: c.cwd },
       }))
-    return [...sessions, ...clineRows].sort(
+    const localRows: SessionInfo[] = localChats
+      .filter((c) => c.cwd === projectDir)
+      .map((c) => ({
+        id: LOCAL_PREFIX + c.id,
+        agent: "local",
+        title: c.title || "(sem título)",
+        model: { providerID: "local", id: c.model || "" },
+        time: { created: c.createdAt, updated: c.updatedAt },
+        location: { directory: c.cwd },
+      }))
+    return [...sessions, ...clineRows, ...localRows].sort(
       (a, b) =>
         (b.time?.updated ?? b.time?.created ?? 0) - (a.time?.updated ?? a.time?.created ?? 0),
     )
-  }, [sessions, clineChats, projectDir])
+  }, [sessions, clineChats, localChats, projectDir])
   const agentOptions = useMemo(() => {
     const list = agents.filter(
       (a) =>
@@ -3059,7 +3163,14 @@ export default function App() {
         description: "Cline — agente de programação autônomo (CLI do Cline) rodando no projeto",
       } as AgentInfo)
     }
-    const order = ["orquestrador", "cline", "build", "revisor", "plan"]
+    if (!list.some((a) => a.id === "local")) {
+      list.push({
+        id: "local",
+        mode: "primary",
+        description: "Local — conversa direta com um modelo da fila local, fora dos agentes do Harness",
+      } as AgentInfo)
+    }
+    const order = ["orquestrador", "local", "cline", "build", "revisor", "plan"]
     return [...list].sort((a, b) => {
       const ia = order.indexOf(a.id)
       const ib = order.indexOf(b.id)
@@ -3105,6 +3216,13 @@ export default function App() {
     sentTextRef.current[sid] = text
     sentFilesRef.current[sid] = attached
     try {
+      if (isLocalSession(sid)) {
+        const chatId = sid.slice(LOCAL_PREFIX.length)
+        await local.prompt(chatId, text, attached)
+        setRunning(true)
+        pollLocal(chatId)
+        return
+      }
       const label = text || pending.map((p) => p.file.name).join(", ")
       await git.checkpoint(projectDir, `antes: ${shortValue(label, 70)}`).catch(() => null)
       if (isClineSession(sid)) {
@@ -3161,7 +3279,61 @@ export default function App() {
     })
   }
 
+  function preferredLocalModel(): string {
+    const fromEngineLocal = model && model.providerID === "ollama" ? model.id : ""
+    return fromEngineLocal || localModels.find((m) => m.id)?.id || ""
+  }
+
+  async function newLocalSession() {
+    try {
+      const list = await local.models().catch(() => [] as LocalModelInfo[])
+      if (list.length > 0) setLocalModels(list)
+      const preferred = preferredLocalModel()
+      const { chat } = await local.create(projectDir, preferred)
+      setLocalChats((prev) => [chat, ...prev.filter((c) => c.id !== chat.id)])
+      setAgent("local")
+      localStorage.setItem(AGENT_STORAGE, "local")
+      await selectSession(LOCAL_PREFIX + chat.id)
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  async function openLocalChat() {
+    setFallbackNote(null)
+    try {
+      const list = await local.chats().catch(() => localChats)
+      setLocalChats(list)
+      const existing = list.find((c) => c.cwd === projectDir)
+      if (existing) {
+        setAgent("local")
+        localStorage.setItem(AGENT_STORAGE, "local")
+        await selectSession(LOCAL_PREFIX + existing.id)
+        return
+      }
+      await newLocalSession()
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  async function changeLocalModel(next: string) {
+    if (!localChat) return
+    const prevModel = localChat.model
+    setLocalChats((prev) => prev.map((c) => (c.id === localChat.id ? { ...c, model: next } : c)))
+    try {
+      await local.setModel(localChat.id, next)
+    } catch (e) {
+      setLocalChats((prev) => prev.map((c) => (c.id === localChat.id ? { ...c, model: prevModel } : c)))
+      setError(String(e))
+    }
+  }
+
   async function newSession() {
+    if (agent === "local" || isLocalSession(sessionId)) {
+      await newLocalSession()
+      return
+    }
     if (agent === "cline" || isClineSession(sessionId)) {
       try {
         const { chat } = await cline.create(projectDir)
@@ -3198,6 +3370,11 @@ export default function App() {
       localStorage.setItem(AGENT_STORAGE, "cline")
       return
     }
+    if (isLocalSession(id)) {
+      setAgent("local")
+      localStorage.setItem(AGENT_STORAGE, "local")
+      return
+    }
     try {
       const info = await api.session(id)
       if (!info) return
@@ -3228,6 +3405,16 @@ export default function App() {
 
   async function stopRun() {
     if (!sessionId) return
+    if (isLocalSession(sessionId)) {
+      stopLocalPoll()
+      try {
+        await local.interrupt(sessionId.slice(LOCAL_PREFIX.length))
+      } catch (e) {
+        setError(String(e))
+      }
+      setRunning(false)
+      return
+    }
     if (isClineSession(sessionId)) {
       stopClinePoll()
       try {
@@ -3257,7 +3444,7 @@ export default function App() {
   }
 
   async function changeModel(key: string) {
-    if (isClineSession(sessionId)) return
+    if (isClineSession(sessionId) || isLocalSession(sessionId)) return
     const found = models.find((m) => modelKey(m) === key)
     if (!found) return
     const next: ModelRef = { providerID: found.providerID, id: found.id }
@@ -3298,11 +3485,15 @@ export default function App() {
   }
 
   async function changeAgent(next: string) {
+    if (next === "local") {
+      await openLocalChat()
+      return
+    }
     if (next === "cline") {
       await openClineChat()
       return
     }
-    if (isClineSession(sessionId)) {
+    if (isClineSession(sessionId) || isLocalSession(sessionId)) {
       setAgent(next)
       setFallbackNote(null)
       localStorage.setItem(AGENT_STORAGE, next)
@@ -3600,6 +3791,22 @@ export default function App() {
               >
                 Cline{clineChat ? ` · ${clineChat.provider}/${clineChat.model}` : ""}
               </span>
+            ) : onLocal ? (
+              <select
+                className="model-select"
+                value={localChat?.model ?? ""}
+                onChange={(e) => void changeLocalModel(e.target.value)}
+                title="Modelo local desta conversa (fila local 127.0.0.1:8791)"
+              >
+                {localChat?.model && !localModels.some((m) => m.id === localChat.model) && (
+                  <option value={localChat.model}>{localChat.model}</option>
+                )}
+                {localModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name || m.id}
+                  </option>
+                ))}
+              </select>
             ) : (
               <select
                 className="model-select"
@@ -3636,6 +3843,8 @@ export default function App() {
                     ? "Orquestrador"
                     : a.id === "cline"
                       ? "Cline"
+                    : a.id === "local"
+                      ? "Local"
                     : a.id === "build"
                       ? "Build"
                       : a.id === "revisor"
@@ -3677,7 +3886,15 @@ export default function App() {
         <div className="messages">
           {visibleMessages.length === 0 && (
             <div className="empty-chat">
-              {onCline ? (
+              {onLocal ? (
+                <>
+                  <h2>Local</h2>
+                  <p>
+                    Conversa direta com um modelo da fila local (porta 8791), fora dos agentes do Harness: só
+                    chat, sem ferramentas nem edição de arquivos. Escolha o modelo no seletor do topo.
+                  </p>
+                </>
+              ) : onCline ? (
                 <>
                   <h2>Cline</h2>
                   <p>

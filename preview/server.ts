@@ -36,6 +36,17 @@ import {
   listChats,
   promptChat,
 } from "./cline"
+import {
+  chatMessages as localChatMessages,
+  createChat as createLocalChat,
+  getUpload as getLocalUpload,
+  interruptChat as interruptLocalChat,
+  killAll as killAllLocal,
+  listChats as listLocalChats,
+  localModels,
+  promptChat as promptLocalChat,
+  setChatModel,
+} from "./local"
 
 const PORT = Number(process.env.PREVIEW_PORT ?? 8790)
 const TOKEN = process.env.PREVIEW_TOKEN ?? ""
@@ -1251,6 +1262,73 @@ const server = Bun.serve({
         headers: { "content-type": got.type, "cache-control": "no-store", "x-content-type-options": "nosniff" },
       })
     }
+    if (url.pathname === "/local/models" && req.method === "GET") {
+      try {
+        return json({ models: await localModels() })
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 503)
+      }
+    }
+    if (url.pathname === "/local/chats" && req.method === "GET") {
+      return json({ chats: listLocalChats() })
+    }
+    if (url.pathname === "/local/chats" && req.method === "POST") {
+      try {
+        const body = (await req.json().catch(() => ({}))) as { cwd?: string; model?: string; title?: string }
+        const cwd = ensureAllowed(body.cwd || projectRoot)
+        if (!statSync(cwd).isDirectory()) throw new Error("Caminho do projeto inválido.")
+        return json({ chat: createLocalChat(cwd, body.model, body.title) }, 201)
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/local/messages" && req.method === "GET") {
+      const res = localChatMessages(url.searchParams.get("session") || "")
+      if (!res) return json({ error: "Conversa local não encontrada." }, 404)
+      return json(res)
+    }
+    if (url.pathname === "/local/prompt" && req.method === "POST") {
+      try {
+        const body = (await req.json().catch(() => ({}))) as {
+          session?: string
+          text?: string
+          files?: { name?: string; uri?: string }[]
+        }
+        if (!body.session) return json({ error: "Informe { session, text }." }, 400)
+        await promptLocalChat(body.session, String(body.text ?? ""), Array.isArray(body.files) ? body.files : [])
+        return json({ ok: true })
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/local/interrupt" && req.method === "POST") {
+      try {
+        const body = (await req.json().catch(() => ({}))) as { session?: string }
+        if (!body.session) return json({ error: "Informe { session }." }, 400)
+        return json({ ok: interruptLocalChat(body.session) })
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/local/model" && req.method === "POST") {
+      try {
+        const body = (await req.json().catch(() => ({}))) as { session?: string; model?: string }
+        if (!body.session || typeof body.model !== "string") {
+          return json({ error: "Informe { session, model }." }, 400)
+        }
+        if (!setChatModel(body.session, body.model)) return json({ error: "Conversa local não encontrada." }, 404)
+        return json({ ok: true })
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/local/upload" && req.method === "GET") {
+      const got = getLocalUpload(url.searchParams.get("chat") || "", url.searchParams.get("name") || "")
+      if (!got) return new Response("Anexo não encontrado.", { status: 404 })
+      return new Response(got.data, {
+        headers: { "content-type": got.type, "cache-control": "no-store", "x-content-type-options": "nosniff" },
+      })
+    }
     if (url.pathname === "/git/status") {
       try {
         return json(gitStatus(url.searchParams.get("dir")))
@@ -1322,11 +1400,13 @@ console.log(`preview manager on http://127.0.0.1:${server.port}`)
 
 process.on("SIGTERM", () => {
   killAllCline()
+  killAllLocal()
   stop()
   process.exit(0)
 })
 process.on("SIGINT", () => {
   killAllCline()
+  killAllLocal()
   stop()
   process.exit(0)
 })
