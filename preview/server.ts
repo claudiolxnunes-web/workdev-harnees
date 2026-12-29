@@ -14,6 +14,7 @@ import {
   constants as fsConstants,
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -1157,6 +1158,26 @@ const server = Bun.serve({
         if (req.method === "POST") {
           const body = await req.json().catch(() => ({}))
           return json({ ok: true, ...writeRouting(body) })
+        }
+        return json({ error: "Método não permitido." }, 405)
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/lessons") {
+      // Lições globais do Harness (arquivo lido como instrução em toda sessão).
+      const lessons = resolve(HARNESS_DIR, ".home", "memory", "licoes.md")
+      try {
+        if (req.method === "GET") {
+          const content = existsSync(lessons) ? readFileSync(lessons, "utf8") : ""
+          return json({ content, path: lessons })
+        }
+        if (req.method === "POST") {
+          const body = (await req.json().catch(() => ({}))) as { content?: unknown }
+          if (typeof body.content !== "string") return json({ error: "Informe { content }." }, 400)
+          mkdirSync(dirname(lessons), { recursive: true })
+          writeFileSync(lessons, body.content)
+          return json({ ok: true, path: lessons })
         }
         return json({ error: "Método não permitido." }, 405)
       } catch (e) {

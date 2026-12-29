@@ -278,6 +278,12 @@ export const preview = {
     }),
   start: (dir: string) => request<PreviewStatus>("/preview/start", { method: "POST", body: JSON.stringify({ dir }) }),
   stop: () => request<PreviewStatus>("/preview/stop", { method: "POST", body: JSON.stringify({}) }),
+  lessons: () => request<{ content: string; path?: string }>("/preview/lessons"),
+  saveLessons: (content: string) =>
+    request<{ ok: boolean; path?: string }>("/preview/lessons", {
+      method: "POST",
+      body: JSON.stringify({ content }),
+    }),
 }
 
 export type ClineConfig = { configured: boolean; provider: string; model: string; baseUrl: string }

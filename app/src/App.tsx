@@ -2126,6 +2126,9 @@ export default function App() {
   const [memValue, setMemValue] = useState("")
   const [memSaving, setMemSaving] = useState(false)
   const [memNote, setMemNote] = useState("")
+  const [lessonsValue, setLessonsValue] = useState("")
+  const [lessonsSaving, setLessonsSaving] = useState(false)
+  const [lessonsNote, setLessonsNote] = useState("")
   const [maxRight, setMaxRight] = useState<boolean>(() => localStorage.getItem(MAX_RIGHT_STORAGE) === "1")
   const [verdicts, setVerdicts] = useState<Record<string, Verdict>>({})
   const verdictTried = useRef<Set<string>>(new Set())
@@ -2453,11 +2456,18 @@ export default function App() {
 
   async function loadMemory() {
     setMemNote("")
+    setLessonsNote("")
     try {
       const f = await files.read(`${projectDir}/.workdev-memory.md`)
       setMemValue(f.content)
     } catch {
       setMemValue("")
+    }
+    try {
+      const l = await preview.lessons()
+      setLessonsValue(l.content)
+    } catch {
+      setLessonsValue("")
     }
   }
 
@@ -2471,6 +2481,19 @@ export default function App() {
       setMemNote(String(e))
     } finally {
       setMemSaving(false)
+    }
+  }
+
+  async function saveLessons() {
+    setLessonsSaving(true)
+    setLessonsNote("")
+    try {
+      await preview.saveLessons(lessonsValue)
+      setLessonsNote("Salvo ✓")
+    } catch (e) {
+      setLessonsNote(String(e))
+    } finally {
+      setLessonsSaving(false)
     }
   }
 
@@ -4304,22 +4327,45 @@ export default function App() {
           </div>
         ) : rightTab === "memory" ? (
           <div className="memory-pane">
-            <div className="memory-head">
-              <div>
-                <div className="memory-title">Memória do projeto</div>
-                <div className="hint">
-                  .workdev-memory.md — o agente lê automaticamente como instruções do projeto.
+            <div className="memory-section">
+              <div className="memory-head">
+                <div>
+                  <div className="memory-title">Memória do projeto</div>
+                  <div className="hint">
+                    .workdev-memory.md — o agente lê automaticamente como instruções do projeto.
+                  </div>
                 </div>
               </div>
+              {memNote && <div className="memory-note">{memNote}</div>}
+              <textarea
+                className="memory-editor"
+                value={memValue}
+                onChange={(e) => setMemValue(e.target.value)}
+                placeholder="Decisões arquiteturais, convenções, preferências do projeto…"
+                spellCheck={false}
+              />
             </div>
-            {memNote && <div className="memory-note">{memNote}</div>}
-            <textarea
-              className="memory-editor"
-              value={memValue}
-              onChange={(e) => setMemValue(e.target.value)}
-              placeholder="Decisões arquiteturais, convenções, preferências do projeto…"
-              spellCheck={false}
-            />
+            <div className="memory-section">
+              <div className="memory-head">
+                <div>
+                  <div className="memory-title">Lições e aprendizados</div>
+                  <div className="hint">
+                    .home/memory/licoes.md — global, lido em toda sessão. O revisor grava lição automática ao reprovar; o agente usa guardar_licao.
+                  </div>
+                </div>
+                <button className="btn primary small" onClick={saveLessons} disabled={lessonsSaving}>
+                  {lessonsSaving ? "Salvando…" : "Salvar lições"}
+                </button>
+              </div>
+              {lessonsNote && <div className="memory-note">{lessonsNote}</div>}
+              <textarea
+                className="memory-editor"
+                value={lessonsValue}
+                onChange={(e) => setLessonsValue(e.target.value)}
+                placeholder="Lições automáticas do revisor e lições guardadas pelo agente aparecem aqui…"
+                spellCheck={false}
+              />
+            </div>
           </div>
         ) : (
           <div className="code-pane">

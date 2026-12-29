@@ -1740,6 +1740,20 @@ pre {
 .memory-editor:focus {
   border-color: #3b5b8c;
 }
+.memory-section {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.memory-section + .memory-section {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.memory-section .memory-editor {
+  min-height: 140px;
+}
 
 /* ---------- Painel direito em largura total ---------- */
 .app.right-max {

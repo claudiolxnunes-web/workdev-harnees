@@ -2,7 +2,8 @@
   "$schema": "https://opencode.ai/config.json",
   "default_agent": "orquestrador",
   "instructions": [
-    ".workdev-memory.md"
+    ".workdev-memory.md",
+    "{env:WORKDEV_HARNESS_HOME}/.home/memory/licoes.md"
   ],
   "skills": {
     "paths": [
