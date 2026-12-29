@@ -133,6 +133,11 @@
         "environment": {
           "XDG_CONFIG_HOME": "{env:HOME}/.config"
         }
+      },
+      "jev": {
+        "type": "local",
+        "command": ["bun", "{env:WORKDEV_HARNESS_HOME}/jev/server.ts"],
+        "codemode": false
       }
     }
   }
