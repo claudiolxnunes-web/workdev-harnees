@@ -37,6 +37,13 @@ import {
   promptChat,
 } from "./cline"
 import {
+  curatorStatus,
+  isCuratorRunning,
+  runCurator,
+  saveConfig as saveCuratorConfig,
+  startCuratorScheduler,
+} from "../curator/server"
+import {
   chatMessages as localChatMessages,
   createChat as createLocalChat,
   getUpload as getLocalUpload,
@@ -1195,6 +1202,27 @@ const server = Bun.serve({
         return json({ error: e instanceof Error ? e.message : String(e) }, 400)
       }
     }
+    if (url.pathname === "/curator" && req.method === "GET") {
+      return json(curatorStatus())
+    }
+    if (url.pathname === "/curator/settings" && req.method === "POST") {
+      try {
+        const body = (await req.json().catch(() => ({}))) as Record<string, unknown>
+        const config = saveCuratorConfig(body)
+        return json({ ok: true, config, status: curatorStatus() })
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/curator/run" && req.method === "POST") {
+      if (isCuratorRunning()) return json({ started: false, error: "o curador já está rodando" }, 409)
+      const body = (await req.json().catch(() => ({}))) as { dryRun?: unknown }
+      const dryRun = body.dryRun === true
+      void runCurator({ trigger: dryRun ? "simulacao" : "manual", dryRun }).catch((e) =>
+        console.warn("[curador] falhou:", String(e)),
+      )
+      return json({ started: true, dryRun })
+    }
     if (url.pathname === "/queue" || url.pathname === "/queue/clear") {
       const base = "http://127.0.0.1:8791"
       try {
@@ -1396,6 +1424,7 @@ const server = Bun.serve({
   },
 })
 
+startCuratorScheduler()
 console.log(`preview manager on http://127.0.0.1:${server.port}`)
 
 process.on("SIGTERM", () => {

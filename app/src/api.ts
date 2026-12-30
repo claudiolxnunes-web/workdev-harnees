@@ -286,6 +286,62 @@ export const preview = {
     }),
 }
 
+export type CuratorConfig = {
+  enabled: boolean
+  intervalHours: number
+  model: string
+  staleAfterDays: number
+  archiveAfterDays: number
+  maxActions: number
+}
+
+export type CuratorManagedSkill = {
+  id: string
+  description: string
+  useCount: number
+  patchCount: number
+  state: string
+  createdAt?: string
+  lastUsedAt?: string
+  lastPatchedAt?: string
+}
+
+export type CuratorStatus = {
+  config: CuratorConfig
+  state: {
+    last_run_at: string | null
+    last_trigger: string | null
+    last_model: string | null
+    last_summary: string
+    last_error: string | null
+    last_duration_ms: number | null
+    run_count: number
+    promoted_lessons: Record<string, string>
+    reviewed_lessons: Record<string, string>
+  }
+  running: boolean
+  report: string
+  managed: CuratorManagedSkill[]
+  totalSkills: number
+  pendingLessons: number
+  promotedLessons: number
+  schedulerActive: boolean
+}
+
+export const curator = {
+  status: () => request<CuratorStatus>("/preview/curator"),
+  save: (patch: Partial<CuratorConfig>) =>
+    request<{ ok: boolean; config: CuratorConfig; status: CuratorStatus }>("/preview/curator/settings", {
+      method: "POST",
+      body: JSON.stringify(patch),
+    }),
+  run: (dryRun = false) =>
+    request<{ started: boolean; dryRun?: boolean }>("/preview/curator/run", {
+      method: "POST",
+      body: JSON.stringify({ dryRun }),
+    }),
+}
+
 export type ClineConfig = { configured: boolean; provider: string; model: string; baseUrl: string }
 export type ClineChatInfo = {
   id: string

@@ -3,6 +3,7 @@ import {
   agentConfig,
   api,
   cline,
+  curator,
   local,
   files,
   git,
@@ -16,6 +17,8 @@ import {
   type AgentPermission,
   type ClineChatInfo,
   type CommandInfo,
+  type CuratorConfig,
+  type CuratorStatus,
   type LocalChatInfo,
   type LocalModelInfo,
   type FsEntry,
@@ -2138,6 +2141,38 @@ export default function App() {
   const [lessonsValue, setLessonsValue] = useState("")
   const [lessonsSaving, setLessonsSaving] = useState(false)
   const [lessonsNote, setLessonsNote] = useState("")
+  const [curatorState, setCuratorState] = useState<CuratorStatus | null>(null)
+  const [curatorBusy, setCuratorBusy] = useState(false)
+  const [curatorDry, setCuratorDry] = useState(false)
+  const [curatorNote, setCuratorNote] = useState("")
+  const [curatorModel, setCuratorModel] = useState("")
+  const [curatorInterval, setCuratorInterval] = useState("")
+  const [curatorMaxActions, setCuratorMaxActions] = useState("")
+
+  useEffect(() => {
+    if (!curatorBusy) return
+    const timer = setInterval(() => {
+      void (async () => {
+        try {
+          const c = await curator.status()
+          setCuratorState(c)
+          if (!c.running) {
+            setCuratorBusy(false)
+            setCuratorNote(
+              curatorDry
+                ? "Simulação concluída — veja o relatório abaixo (nada foi gravado) ✓"
+                : c.state.last_error
+                  ? `Falhou: ${c.state.last_error}`
+                  : "Curador rodou ✓",
+            )
+          }
+        } catch {
+          // próxima tentativa
+        }
+      })()
+    }, 1500)
+    return () => clearInterval(timer)
+  }, [curatorBusy, curatorDry])
   const [maxRight, setMaxRight] = useState<boolean>(() => localStorage.getItem(MAX_RIGHT_STORAGE) === "1")
   const [verdicts, setVerdicts] = useState<Record<string, Verdict>>({})
   const verdictTried = useRef<Set<string>>(new Set())
@@ -2519,6 +2554,60 @@ export default function App() {
       setLessonsValue(l.content)
     } catch {
       setLessonsValue("")
+    }
+    await loadCurator(true)
+  }
+
+  async function loadCurator(initFields = false) {
+    try {
+      const c = await curator.status()
+      setCuratorState(c)
+      if (initFields) {
+        setCuratorModel(c.config.model)
+        setCuratorInterval(String(c.config.intervalHours))
+        setCuratorMaxActions(String(c.config.maxActions))
+      }
+    } catch (e) {
+      setCuratorNote(String(e))
+    }
+  }
+
+  async function saveCuratorSettings(patch: Partial<CuratorConfig>) {
+    setCuratorNote("")
+    try {
+      const r = await curator.save(patch)
+      setCuratorState(r.status)
+      setCuratorModel(r.config.model)
+      setCuratorInterval(String(r.config.intervalHours))
+      setCuratorMaxActions(String(r.config.maxActions))
+      setCuratorNote("Configuração salva ✓")
+    } catch (e) {
+      setCuratorNote(String(e))
+    }
+  }
+
+  async function saveCuratorFields() {
+    const intervalHours = Number(curatorInterval)
+    const maxActions = Number(curatorMaxActions)
+    if (!Number.isFinite(intervalHours) || intervalHours < 1 || intervalHours > 720) {
+      setCuratorNote("Intervalo inválido (1–720 h).")
+      return
+    }
+    if (!Number.isFinite(maxActions) || maxActions < 0 || maxActions > 20) {
+      setCuratorNote("Máx. de ações inválido (0–20).")
+      return
+    }
+    await saveCuratorSettings({ model: curatorModel.trim(), intervalHours, maxActions })
+  }
+
+  async function runCuratorNow(dryRun: boolean) {
+    setCuratorNote(dryRun ? "Simulando… (não grava nada)" : "Rodando o curador…")
+    try {
+      await curator.run(dryRun)
+      setCuratorDry(dryRun)
+      setCuratorBusy(true)
+    } catch (e) {
+      setCuratorNote(String(e))
     }
   }
 
@@ -4582,6 +4671,103 @@ export default function App() {
                 placeholder="Lições automáticas do revisor e lições guardadas pelo agente aparecem aqui…"
                 spellCheck={false}
               />
+            </div>
+            <div className="memory-section">
+              <div className="memory-head">
+                <div>
+                  <div className="memory-title">Curador de skills</div>
+                  <div className="hint">
+                    .home/memory/curator.json — transforma lições e uso em skills próprias (skills/&lt;nome&gt;/SKILL.md).
+                    Só mexe nas skills criadas por ele; as demais ficam intocadas. Ledger e relatório em .home/memory/.
+                  </div>
+                </div>
+                <div className="curator-actions">
+                  <label className="curator-check" title="Agendador automático do curador">
+                    <input
+                      type="checkbox"
+                      checked={curatorState?.config.enabled ?? true}
+                      onChange={(e) => saveCuratorSettings({ enabled: e.target.checked })}
+                    />
+                    Ativo
+                  </label>
+                  <button
+                    className="btn small"
+                    onClick={() => runCuratorNow(true)}
+                    disabled={curatorBusy || Boolean(curatorState?.running)}
+                  >
+                    Simular
+                  </button>
+                  <button
+                    className="btn primary small"
+                    onClick={() => runCuratorNow(false)}
+                    disabled={curatorBusy || Boolean(curatorState?.running)}
+                  >
+                    {curatorBusy || curatorState?.running ? "Rodando…" : "Rodar agora"}
+                  </button>
+                </div>
+              </div>
+              {curatorNote && <div className="memory-note">{curatorNote}</div>}
+              {curatorState ? (
+                <>
+                  <div className="curator-fields">
+                    <label>
+                      Modelo
+                      <input
+                        className="curator-input"
+                        value={curatorModel}
+                        onChange={(e) => setCuratorModel(e.target.value)}
+                        placeholder="deepseek/deepseek-flash"
+                        spellCheck={false}
+                      />
+                    </label>
+                    <label>
+                      Intervalo (h)
+                      <input
+                        className="curator-input curator-num"
+                        value={curatorInterval}
+                        onChange={(e) => setCuratorInterval(e.target.value)}
+                        inputMode="numeric"
+                      />
+                    </label>
+                    <label>
+                      Máx. ações
+                      <input
+                        className="curator-input curator-num"
+                        value={curatorMaxActions}
+                        onChange={(e) => setCuratorMaxActions(e.target.value)}
+                        inputMode="numeric"
+                      />
+                    </label>
+                    <button className="btn small" onClick={saveCuratorFields}>
+                      Salvar config
+                    </button>
+                  </div>
+                  <div className="hint">
+                    Último ciclo:{" "}
+                    {curatorState.state.last_run_at
+                      ? new Date(curatorState.state.last_run_at).toLocaleString()
+                      : "nunca"}{" "}
+                    · skills: {curatorState.totalSkills} · lições pendentes: {curatorState.pendingLessons} · agendador:{" "}
+                    {curatorState.schedulerActive ? "ativo" : "inativo"}
+                  </div>
+                  {curatorState.managed.length > 0 && (
+                    <div className="hint">
+                      Skills do curador:{" "}
+                      {curatorState.managed
+                        .map((m) => `${m.id} (${m.useCount} uso${m.useCount === 1 ? "" : "s"}, ${m.state})`)
+                        .join(" · ")}
+                    </div>
+                  )}
+                  <textarea
+                    className="memory-editor curator-report"
+                    value={curatorState.report || "(sem relatório ainda)"}
+                    readOnly
+                    spellCheck={false}
+                  />
+                </>
+              ) : (
+                <div className="hint">Carregando curador…</div>
+              )}
             </div>
           </div>
         ) : (

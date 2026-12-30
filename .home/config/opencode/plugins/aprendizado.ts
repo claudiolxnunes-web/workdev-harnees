@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url"
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const HARNESS_HOME = process.env.WORKDEV_HARNESS_HOME?.trim() || resolve(PLUGIN_DIR, "../../../..")
 const LESSONS_FILE = join(HARNESS_HOME, ".home", "memory", "licoes.md")
+const USAGE_FILE = join(HARNESS_HOME, ".home", "memory", "skill-usage.json")
 const MAX_CHARS = 700
 const MAX_ENTRIES = 60
 
@@ -76,6 +77,31 @@ function appendLesson(kind: string, text: string): { salvo: boolean; total: numb
   } catch (e) {
     console.warn("[workdev.aprendizado] não consegui gravar a lição:", String(e))
     return { salvo: false, total: entries.length }
+  }
+}
+
+/** Conta o uso de uma skill (lido pelo curador: uso alimenta o ciclo de vida e as decisões). */
+function touchSkillUsage(id: string) {
+  try {
+    let store: Record<string, Record<string, unknown>> = {}
+    try {
+      const raw = JSON.parse(readFileSync(USAGE_FILE, "utf8"))
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) store = raw
+    } catch {
+      // arquivo novo
+    }
+    const now = new Date().toISOString()
+    const prev = store[id] && typeof store[id] === "object" ? store[id] : {}
+    store[id] = {
+      ...prev,
+      use_count: (typeof prev.use_count === "number" ? prev.use_count : 0) + 1,
+      first_used_at: typeof prev.first_used_at === "string" ? prev.first_used_at : now,
+      last_used_at: now,
+    }
+    mkdirSync(dirname(USAGE_FILE), { recursive: true })
+    writeFileSync(USAGE_FILE, `${JSON.stringify(store, null, 2)}\n`)
+  } catch (e) {
+    console.warn("[workdev.aprendizado] falha ao registrar uso de skill:", String(e))
   }
 }
 
@@ -154,6 +180,17 @@ export default Plugin.define({
         }
       } catch (e) {
         console.warn("[workdev.aprendizado] falha ao extrair lição do revisor:", String(e))
+      }
+    })
+
+    // Uso das skills: alimenta o curador de skills (uso e última utilização).
+    await ctx.tool.hook("execute.after", (event) => {
+      try {
+        if (event.tool !== "skill" || event.status !== "completed") return
+        const input = event.input as { id?: unknown } | null
+        if (input && typeof input.id === "string" && input.id) touchSkillUsage(input.id)
+      } catch (e) {
+        console.warn("[workdev.aprendizado] falha ao registrar uso de skill:", String(e))
       }
     })
 
