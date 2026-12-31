@@ -105,7 +105,7 @@ export type SelectedElement = {
   rect?: { x: number; y: number; width: number; height: number }
 }
 
-export type PromptFile = { uri: string; name?: string }
+export type PromptFile = { uri: string; name?: string; description?: string }
 
 export type PermissionRequest = {
   id: string
@@ -191,13 +191,20 @@ export const api = {
     ).data,
   messages: async (sessionID: string) =>
     (await request<{ data: any[] }>(`/api/session/${encodeURIComponent(sessionID)}/message?limit=200&order=asc`)).data,
-  prompt: (sessionID: string, text: string, files?: PromptFile[]) =>
+  prompt: (sessionID: string, text: string, files?: PromptFile[], delivery?: "steer" | "queue") =>
     request<any>(`/api/session/${encodeURIComponent(sessionID)}/prompt`, {
       method: "POST",
-      body: JSON.stringify(files && files.length > 0 ? { text, files } : { text }),
+      body: JSON.stringify({
+        text,
+        ...(files && files.length > 0 ? { files } : {}),
+        ...(delivery ? { delivery } : {}),
+      }),
     }),
-  interrupt: (sessionID: string) =>
-    request<void>(`/api/session/${encodeURIComponent(sessionID)}/interrupt`, { method: "POST" }),
+  interrupt: (sessionID: string, options?: { resume?: boolean }) =>
+    request<void>(
+      `/api/session/${encodeURIComponent(sessionID)}/interrupt${options?.resume ? "?resume=true" : ""}`,
+      { method: "POST" },
+    ),
   setModel: (sessionID: string, model: ModelRef) =>
     request<any>(`/api/session/${encodeURIComponent(sessionID)}/model`, {
       method: "POST",
@@ -284,6 +291,11 @@ export const preview = {
       method: "POST",
       body: JSON.stringify({ content }),
     }),
+  unzip: (name: string, data: string) =>
+    request<{ ok: boolean; dir: string; uri: string; name: string; fileCount: number; totalBytes: number; manifest: string }>(
+      "/preview/attachments/zip",
+      { method: "POST", body: JSON.stringify({ name, data }) },
+    ),
 }
 
 export type CuratorConfig = {
