@@ -138,6 +138,14 @@
         "type": "local",
         "command": ["bun", "{env:WORKDEV_HARNESS_HOME}/jev/server.ts"],
         "codemode": false
+      },
+      "acessos": {
+        "type": "local",
+        "command": ["bun", "{env:WORKDEV_HARNESS_HOME}/acessos/server.ts"],
+        "codemode": false,
+        "environment": {
+          "GMAIL_USER": "claudiolx.nunes@gmail.com"
+        }
       }
     }
   }

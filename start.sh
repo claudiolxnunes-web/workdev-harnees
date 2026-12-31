@@ -120,6 +120,11 @@ ensure_secret "$SECRETS/preview-token"
 
 export OPENCODE_PASSWORD="${OPENCODE_PASSWORD:-$(cat "$SECRETS/engine-password")}"
 export PREVIEW_TOKEN="${PREVIEW_TOKEN:-$(cat "$SECRETS/preview-token")}"
+# Gmail do MCP "acessos": senha de app do Google (arquivo .home/secrets/gmail-app-password)
+if [ -z "${GMAIL_APP_PASSWORD:-}" ] && [ -s "$SECRETS/gmail-app-password" ]; then
+  export GMAIL_APP_PASSWORD="$(cat "$SECRETS/gmail-app-password")"
+fi
+export GMAIL_USER="${GMAIL_USER:-claudiolx.nunes@gmail.com}"
 export APP_ORIGINS="${APP_ORIGINS:-http://127.0.0.1:5273,http://localhost:5273}"
 export WORKSPACE_ROOT="${WORKSPACE_ROOT:-$H/playground}"
 export PROJECTS_ROOT="${PROJECTS_ROOT:-$HOME}"
