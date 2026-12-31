@@ -244,15 +244,35 @@ function readFileAsDataUrl(file: File): Promise<string> {
   })
 }
 
+function isZipAttachment(p: PendingAttachment) {
+  const name = p.file.name.toLowerCase()
+  const type = (p.file.type || "").toLowerCase()
+  return name.endsWith(".zip") || type === "application/zip" || type === "application/x-zip-compressed"
+}
+
+function utf8Base64(text: string) {
+  const bytes = new TextEncoder().encode(text)
+  let binary = ""
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return btoa(binary)
+}
+
 function filesFromMessage(message: any): PromptFile[] | undefined {
   const list = Array.isArray(message?.files) ? message.files : []
   const out: PromptFile[] = []
   for (const f of list) {
     if (!f) continue
-    if (typeof f.data === "string" && f.data) {
-      out.push({ uri: `data:${f.mime ?? "application/octet-stream"};base64,${f.data}`, name: f.name })
+    const extra = {
+      ...(f.name ? { name: f.name } : {}),
+      ...(typeof f.description === "string" ? { description: f.description } : {}),
+    }
+    // Anexos com source.uri (ex.: pasta extraída de um zip) têm prioridade: o data é uma cópia derivada.
+    if (f.source?.type === "uri" && typeof f.source.uri === "string" && f.source.uri.trim() !== "") {
+      out.push({ uri: f.source.uri, ...extra })
     } else if (typeof f.uri === "string" && f.uri.trim() !== "") {
-      out.push({ uri: f.uri, name: f.name })
+      out.push({ uri: f.uri, ...extra })
+    } else if (typeof f.data === "string" && f.data) {
+      out.push({ uri: `data:${f.mime ?? "application/octet-stream"};base64,${f.data}`, ...extra })
     }
   }
   return out.length > 0 ? out : undefined
@@ -2122,6 +2142,7 @@ export default function App() {
   const [roleNote, setRoleNote] = useState("")
   const [fallbacks, setFallbacks] = useState<Record<string, string[]>>({})
   const [fallbackNote, setFallbackNote] = useState<string | null>(null)
+  const [queueNote, setQueueNote] = useState<string | null>(null)
   const [live, setLive] = useState<LiveBlock | null>(null)
   const [activity, setActivity] = useState("")
   const [inspectOn, setInspectOn] = useState(false)
@@ -2970,6 +2991,20 @@ export default function App() {
         }
         return
       }
+      if (ev.type === "session.retry.scheduled") {
+        const reason = shortValue(ev?.data?.error?.message || ev?.data?.error?.type || "erro do provedor", 140)
+        const attempt = ev?.data?.attempt ?? "?"
+        if (sid === current && current) {
+          setActivity(`erro: ${reason} — nova tentativa ${attempt}…`)
+        } else if (sid) {
+          setFallbackNote(`⚠ Subagente com erro: ${reason} (tentativa ${attempt}).`)
+        }
+        return
+      }
+      if (ev.type === "session.inbox.delivered" || ev.type === "session.inbox.cancelled") {
+        if (sid === current) setQueueNote(null)
+        return
+      }
       if (!sid || sid !== current) return
       const d = ev.data
       if (ev.type === "session.step.started") {
@@ -3212,6 +3247,51 @@ export default function App() {
         : null,
     [clineChats, sessionId],
   )
+
+  // Fallback de sincronização: se um evento SSE se perder (ou um subagente ficar órfão no
+  // /api/session/active), reconcilia o estado "executando" com o motor a cada 2s.
+  useEffect(() => {
+    if (!sessionId || onLocal || onCline) return
+    if (!running && !subtreeRuns) return
+    let cancelled = false
+    let ticks = 0
+    let sawActive = false
+    const tick = async () => {
+      try {
+        const act = await api.active()
+        if (cancelled) return
+        setActive(act)
+        const tree = new Set<string>([sessionId])
+        const collect = (id: string) => {
+          for (const c of childrenOf.get(id) ?? []) {
+            tree.add(c.id)
+            collect(c.id)
+          }
+        }
+        collect(sessionId)
+        const any = [...tree].some((id) => act[id]?.type === "running")
+        ticks++
+        if (any) {
+          sawActive = true
+          return
+        }
+        if (sawActive || ticks >= 2) {
+          setRunning(false)
+          setLive(null)
+          setActivity("")
+          setQueueNote(null)
+          scheduleRefresh()
+          refreshSessions()
+        }
+      } catch {}
+    }
+    const timer = window.setInterval(() => void tick(), 2000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [running, subtreeRuns, sessionId, onLocal, onCline, childrenOf, scheduleRefresh, refreshSessions])
+
   const sidebarSessions = useMemo(() => {
     const clineRows: SessionInfo[] = clineChats
       .filter((c) => c.cwd === projectDir)
@@ -3281,16 +3361,38 @@ export default function App() {
     const selected = selectedEl
     const sid = sessionId
     const pending = pendingFiles
-    if ((!typed && !selected && pending.length === 0) || !sid || running) return
+    if ((!typed && !selected && pending.length === 0) || !sid) return
+    const localOrCline = isLocalSession(sid) || isClineSession(sid)
+    // Local/Cline só aceitam uma mensagem por vez; nos agentes do motor dá para mandar durante a execução (steer).
+    if (localOrCline && running) return
+    const steer = !localOrCline && running
     const text = selected ? `${elementContext(selected)}\n\n${typed || "Altere este elemento."}` : typed
     let attached: PromptFile[] | undefined
     if (pending.length > 0) {
       try {
-        attached = await Promise.all(
-          pending.map(async (p) => ({ uri: await readFileAsDataUrl(p.file), name: p.file.name })),
-        )
+        const out: PromptFile[] = []
+        for (const p of pending) {
+          const dataUrl = await readFileAsDataUrl(p.file)
+          if (!localOrCline && isZipAttachment(p)) {
+            // O motor não lê zip como mídia: extraímos dentro do projeto aberto e passamos a pasta + lista de arquivos.
+            const res = await preview.unzip(p.file.name, dataUrl.slice(dataUrl.indexOf(",") + 1))
+            out.push({
+              uri: res.uri,
+              name: `${p.file.name} (extraído)`,
+              description: `Conteúdo do zip extraído em ${res.dir} (${res.fileCount} arquivo(s)). Leia os arquivos com as ferramentas de arquivo.`,
+            })
+            out.push({
+              uri: `data:text/plain;base64,${utf8Base64(res.manifest)}`,
+              name: `conteudo-${p.file.name}.txt`,
+              description: "Lista dos arquivos extraídos do zip.",
+            })
+          } else {
+            out.push({ uri: dataUrl, name: p.file.name })
+          }
+        }
+        attached = out
       } catch (e) {
-        setError(`Não foi possível ler o anexo: ${String(e)}`)
+        setError(`Não foi possível ler o anexo: ${e instanceof Error ? e.message : String(e)}`)
         return
       }
     }
@@ -3321,8 +3423,9 @@ export default function App() {
         pollCline(chatId)
         return
       }
-      await api.prompt(sid, text, attached)
+      await api.prompt(sid, text, attached, steer ? "steer" : undefined)
       setRunning(true)
+      if (steer) setQueueNote("Mensagem enviada — será incorporada na próxima etapa do agente.")
       scheduleRefresh()
     } catch (e) {
       setError(String(e))
@@ -3524,9 +3627,31 @@ export default function App() {
         }
       }
       collect(sessionId)
-      const running = [...ids].filter((id) => act[id]?.type === "running")
-      await Promise.all((running.includes(sessionId) ? running : [sessionId, ...running]).map((id) => api.interrupt(id).catch(() => null)))
+      const wasActive = act[sessionId]?.type === "running"
       setRunning(false)
+      setLive(null)
+      setActivity("")
+      setQueueNote(null)
+      // Interrompe a sessão e todos os descendentes ativos. Na sessão principal, resume=true
+      // retoma o que o usuário digitou durante a execução (steer pendente), se houver.
+      await Promise.all(
+        [...ids].map((id) =>
+          api.interrupt(id, id === sessionId && wasActive ? { resume: true } : undefined).catch(() => null),
+        ),
+      )
+      // O motor encerra a execução de forma assíncrona: espera e interrompe de novo subagentes
+      // que ainda estejam ativos (órfãos que travavam o botão "Parar" e o envio).
+      for (let attempt = 0; attempt < 6; attempt++) {
+        await new Promise((r) => setTimeout(r, 300))
+        const next = await api.active().catch(() => null)
+        if (!next) break
+        setActive(next)
+        const stubborn = [...ids].filter((id) => id !== sessionId && next[id]?.type === "running")
+        if (stubborn.length === 0) break
+        await Promise.all(stubborn.map((id) => api.interrupt(id).catch(() => null)))
+      }
+      void refreshActive()
+      refreshSessions()
     } catch (e) {
       setError(String(e))
     }
@@ -3972,6 +4097,12 @@ export default function App() {
             <button onClick={() => setFallbackNote(null)}>×</button>
           </div>
         )}
+        {queueNote && (
+          <div className="fallback-bar">
+            <span>⏳ {queueNote}</span>
+            <button onClick={() => setQueueNote(null)}>×</button>
+          </div>
+        )}
 
         <div className="messages">
           {visibleMessages.length === 0 && (
@@ -4246,11 +4377,7 @@ export default function App() {
             >
               📎 Anexar
             </button>
-            {running || subtreeRuns ? (
-              <button className="btn danger" onClick={stopRun}>
-                Parar
-              </button>
-            ) : (
+            {(!running || !(onLocal || onCline)) && (
               <button
                 className="btn primary"
                 onClick={send}
@@ -4259,6 +4386,11 @@ export default function App() {
                 Enviar
               </button>
             )}
+            {running || subtreeRuns ? (
+              <button className="btn danger" onClick={stopRun}>
+                Parar
+              </button>
+            ) : null}
           </div>
         </div>
       </section>

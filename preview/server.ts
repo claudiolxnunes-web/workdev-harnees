@@ -7,7 +7,7 @@
 // projeto aberto (com realpath, bloqueando ".." e links simbólicos para fora).
 //
 // Rodar: PREVIEW_TOKEN=... WORKSPACE_ROOT=... bun preview/server.ts
-import { spawn, type ChildProcess } from "node:child_process"
+import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { timingSafeEqual } from "node:crypto"
 import {
   accessSync,
@@ -24,8 +24,9 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs"
-import { homedir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path"
+import { pathToFileURL } from "node:url"
 import {
   chatMessages,
   clineConfig,
@@ -467,6 +468,146 @@ function setProject(rawDir: string) {
   if (state.proc && dir !== projectRoot) stop()
   projectRoot = dir
   return { projectRoot }
+}
+
+// ---------- Anexos .zip: extrai para dentro do projeto aberto (para o agente ler com as ferramentas) ----------
+const ZIP_MAX_ENCODED = 30_000_000 // base64 de um anexo de 20 MB + folga
+const ZIP_MAX_BYTES = 20 * 1024 * 1024
+const ZIP_EXTRACT_SCRIPT = `
+import sys, zipfile, os
+zip_path, dest = sys.argv[1], sys.argv[2]
+max_files = 2000
+max_total = 300 * 1024 * 1024
+with zipfile.ZipFile(zip_path) as z:
+    infos = z.infolist()
+    if len(infos) > max_files:
+        raise SystemExit("zip com arquivos demais (%d; limite %d)" % (len(infos), max_files))
+    for info in infos:
+        name = info.filename
+        if "\\x00" in name:
+            raise SystemExit("entrada invalida no zip")
+        norm = name.replace("\\\\", "/")
+        if norm.startswith("/") or (len(norm) > 1 and norm[1] == ":"):
+            raise SystemExit("caminho absoluto no zip: " + name)
+        if ".." in norm.split("/"):
+            raise SystemExit("caminho com .. no zip: " + name)
+    total = 0
+    for info in infos:
+        out = os.path.join(dest, info.filename)
+        if info.is_dir():
+            os.makedirs(out, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with z.open(info) as src, open(out, "wb") as dst:
+            while True:
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_total:
+                    raise SystemExit("zip descompacta alem do limite")
+                dst.write(chunk)
+print(total)
+`
+
+function zipSlug(raw: string) {
+  return (
+    raw
+      .replace(/\.zip$/i, "")
+      .replace(/[^\p{L}\p{N}._-]+/gu, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 60) || "anexo"
+  )
+}
+
+function zipSizeLabel(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+function walkZipFiles(root: string, rel = ""): { rel: string; size: number }[] {
+  const out: { rel: string; size: number }[] = []
+  const dir = rel ? join(root, rel) : root
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const next = rel ? `${rel}/${entry.name}` : entry.name
+    if (entry.isDirectory()) {
+      out.push(...walkZipFiles(root, next))
+    } else if (entry.isFile()) {
+      let size = 0
+      try {
+        size = statSync(join(root, next)).size
+      } catch {}
+      out.push({ rel: next, size })
+    }
+  }
+  return out
+}
+
+function unzipAttachment(rawName: unknown, rawData: unknown) {
+  const name = basename(String(rawName ?? "")).trim()
+  if (!name) throw new Error("Informe o nome do anexo.")
+  if (typeof rawData !== "string" || rawData.trim() === "") throw new Error("Anexo vazio.")
+  const data = rawData.trim()
+  if (data.length > ZIP_MAX_ENCODED) throw new Error("Zip muito grande (limite 20 MB).")
+  if (!/^[A-Za-z0-9+/=\r\n\s]+$/.test(data)) throw new Error("Conteúdo base64 inválido.")
+  const bytes = Buffer.from(data, "base64")
+  if (bytes.length > ZIP_MAX_BYTES) throw new Error("Zip muito grande (limite 20 MB).")
+  if (bytes.length < 22 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+    throw new Error("O arquivo não é um zip válido.")
+  }
+  const root = join(projectRoot, ".workdev-anexos")
+  mkdirSync(root, { recursive: true })
+  const realRoot = realpathSync(root)
+  if (!inside(projectRoot, realRoot) || deniedSegment(relative(projectRoot, realRoot), PROJECT_DENIED)) {
+    throw new Error("Acesso fora do projeto aberto.")
+  }
+  const stamp = new Date()
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\..+$/, "")
+    .replace("T", "-")
+  const rand = Math.random().toString(36).slice(2, 8)
+  const dest = join(realRoot, `${zipSlug(name)}-${stamp}-${rand}`)
+  mkdirSync(dest)
+  const tmp = mkdtempSync(join(tmpdir(), "workdev-zip-"))
+  try {
+    writeFileSync(join(tmp, "anexo.zip"), bytes)
+    const result = spawnSync("python3", ["-I", "-c", ZIP_EXTRACT_SCRIPT, join(tmp, "anexo.zip"), dest], {
+      encoding: "utf8",
+      timeout: 120_000,
+      maxBuffer: 1024 * 1024,
+    })
+    if (result.error) throw new Error(`Não foi possível descompactar: ${result.error.message}`)
+    if (result.status !== 0) {
+      const msg = (result.stderr || result.stdout || "").trim().split("\n").pop() || "erro ao descompactar"
+      throw new Error(msg.slice(0, 300))
+    }
+  } catch (e) {
+    rmSync(dest, { recursive: true, force: true })
+    throw e
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+  const files = walkZipFiles(dest)
+  const totalBytes = files.reduce((sum, f) => sum + f.size, 0)
+  const shown = files.slice(0, 1500)
+  const manifest = [
+    `Conteúdo de "${name}" extraído em: ${dest}`,
+    `Arquivos: ${files.length} · Tamanho: ${zipSizeLabel(totalBytes)}`,
+    "",
+    ...shown.map((f) => `${f.rel} (${zipSizeLabel(f.size)})`),
+    ...(files.length > shown.length ? [`… e mais ${files.length - shown.length} arquivos`] : []),
+  ].join("\n")
+  return {
+    ok: true,
+    name,
+    dir: dest,
+    uri: pathToFileURL(dest).href,
+    fileCount: files.length,
+    totalBytes,
+    manifest,
+  }
 }
 
 function readText(rawPath: string) {
@@ -1058,6 +1199,14 @@ const server = Bun.serve({
         const body = (await req.json().catch(() => ({}))) as { dir?: string }
         if (!body.dir) return json({ error: "Informe { dir }." }, 400)
         return json({ ok: true, ...setProject(body.dir) })
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/attachments/zip" && req.method === "POST") {
+      try {
+        const body = (await req.json().catch(() => ({}))) as { name?: unknown; data?: unknown }
+        return json(unzipAttachment(body.name, body.data))
       } catch (e) {
         return json({ error: e instanceof Error ? e.message : String(e) }, 400)
       }
