@@ -43,6 +43,7 @@ import {
 } from "./api"
 import DOMPurify from "dompurify"
 import { marked } from "marked"
+import { UsagePane } from "./UsagePane"
 
 const MODEL_STORAGE = "workdev.model"
 const SESSION_STORAGE = "workdev.session"
@@ -2121,7 +2122,7 @@ export default function App() {
   const [showLogs, setShowLogs] = useState(false)
   const [active, setActive] = useState<Record<string, { type: string }>>({})
   const [rightTab, setRightTab] = useState<
-    "preview" | "tasks" | "code" | "caps" | "agents" | "providers" | "routing" | "local" | "git" | "memory"
+    "preview" | "tasks" | "code" | "caps" | "agents" | "providers" | "usage" | "routing" | "local" | "git" | "memory"
   >("preview")
 
   const [projectDir, setProjectDir] = useState<string>(() => localStorage.getItem(PROJECT_STORAGE) || WORKSPACE)
@@ -4443,6 +4444,12 @@ export default function App() {
               Provedores
             </button>
             <button
+              className={`tab ${rightTab === "usage" ? "active" : ""}`}
+              onClick={() => setRightTab("usage")}
+            >
+              Uso
+            </button>
+            <button
               className={`tab ${rightTab === "routing" ? "active" : ""}`}
               onClick={() => {
                 setRightTab("routing")
@@ -4537,6 +4544,8 @@ export default function App() {
                 {providersLoading ? "Carregando…" : "Atualizar"}
               </button>
             </div>
+          ) : rightTab === "usage" ? (
+            <div className="preview-actions" />
           ) : rightTab === "routing" ? (
             <div className="preview-actions">
               <button
@@ -4687,6 +4696,8 @@ export default function App() {
             health={health}
             onTestProviders={() => checkProviders(models)}
           />
+        ) : rightTab === "usage" ? (
+          <UsagePane />
         ) : rightTab === "routing" ? (
           <RoutingPane
             models={models}
