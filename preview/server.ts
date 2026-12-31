@@ -55,6 +55,7 @@ import {
   promptChat as promptLocalChat,
   setChatModel,
 } from "./local"
+import { usageReport } from "./usage"
 
 const PORT = Number(process.env.PREVIEW_PORT ?? 8790)
 const TOKEN = process.env.PREVIEW_TOKEN ?? ""
@@ -1349,6 +1350,13 @@ const server = Bun.serve({
         return json({ error: "Método não permitido." }, 405)
       } catch (e) {
         return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+      }
+    }
+    if (url.pathname === "/usage" && req.method === "GET") {
+      try {
+        return json(await usageReport(projectRoot, url.searchParams.get("refresh") === "1"))
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 500)
       }
     }
     if (url.pathname === "/curator" && req.method === "GET") {

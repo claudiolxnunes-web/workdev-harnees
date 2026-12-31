@@ -273,6 +273,67 @@ export type LocalQueueStatus = {
   queueLength: number
 }
 
+export type UsageTokens = {
+  input: number
+  output: number
+  reasoning: number
+  cacheRead: number
+  cacheWrite: number
+  total: number
+}
+export type UsageBucket = { cost: number; requests: number; tokens: UsageTokens }
+export type UsageBalance = {
+  kind: "balance" | "credits" | "local" | "none" | "error"
+  currency?: string
+  remaining?: number
+  total?: number
+  used?: number
+  available?: boolean
+  online?: boolean
+  details: { label: string; value: string }[]
+  note?: string
+}
+export type UsageProvider = {
+  providerID: string
+  name: string
+  connected: boolean
+  local: boolean
+  today: UsageBucket
+  month: UsageBucket
+  all: UsageBucket
+  lastUsed: number | null
+  freeModels: number
+  totalModels: number
+  balance: UsageBalance
+}
+export type UsageModel = {
+  providerID: string
+  modelID: string
+  name?: string
+  free: boolean
+  today: UsageBucket
+  month: UsageBucket
+  all: UsageBucket
+}
+export type UsageAgent = {
+  agent: string
+  label: string
+  model: string | null
+  fallbacks: string[]
+  today: UsageBucket
+  month: UsageBucket
+  all: UsageBucket
+}
+export type UsageReport = {
+  generatedAt: number
+  totals: { today: UsageBucket; week: UsageBucket; month: UsageBucket; all: UsageBucket }
+  daily: { date: string; cost: number; requests: number; tokens: number }[]
+  providers: UsageProvider[]
+  models: UsageModel[]
+  agents: UsageAgent[]
+  notes: string[]
+}
+
 export const preview = {
   status: () => request<PreviewStatus>("/preview/status"),
   queue: () => request<LocalQueueStatus>("/preview/queue"),
@@ -296,6 +357,7 @@ export const preview = {
       "/preview/attachments/zip",
       { method: "POST", body: JSON.stringify({ name, data }) },
     ),
+  usage: (refresh = false) => request<UsageReport>(`/preview/usage${refresh ? "?refresh=1" : ""}`),
 }
 
 export type CuratorConfig = {
