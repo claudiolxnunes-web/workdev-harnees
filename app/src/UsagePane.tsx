@@ -245,18 +245,24 @@ export function UsagePane() {
                   <BalanceBlock p={p} />
                   <div className="usage-provider-usage">
                     <span>
-                      <b>Hoje</b> {money("USD", p.today.cost)}{" "}
-                      <span className="usage-muted">({p.today.requests} req)</span>
+                      <b>Tokens</b> hoje {compact(p.today.tokens.total)} · 30 dias {compact(p.month.tokens.total)} · total{" "}
+                      {compact(p.all.tokens.total)}
                     </span>
                     <span>
-                      <b>30 dias</b> {money("USD", p.month.cost)}
-                    </span>
-                    <span>
-                      <b>Total</b> {money("USD", p.all.cost)}
+                      <b>Custo</b> hoje {money("USD", p.today.cost)} · 30 dias {money("USD", p.month.cost)} · total{" "}
+                      {money("USD", p.all.cost)}
                     </span>
                     <span className="usage-muted">
-                      {p.all.requests} req · {compact(p.all.tokens.total)} tokens
+                      {p.today.requests} req hoje · {p.all.requests} req no total
                     </span>
+                    {p.all.tokens.cacheRead > 0 && (
+                      <span
+                        className="usage-muted"
+                        title={`entrada ${compact(p.all.tokens.input)} · saída ${compact(p.all.tokens.output)} · raciocínio ${compact(p.all.tokens.reasoning)} · cache lido ${compact(p.all.tokens.cacheRead)} · cache escrito ${compact(p.all.tokens.cacheWrite)}`}
+                      >
+                        cache lido {compact(p.all.tokens.cacheRead)}
+                      </span>
+                    )}
                     {p.lastUsed && <span className="usage-muted">último uso {when(p.lastUsed)}</span>}
                   </div>
                 </div>
@@ -276,7 +282,8 @@ export function UsagePane() {
                     <th>Hoje</th>
                     <th>30 dias</th>
                     <th>Total</th>
-                    <th>Tokens (30d)</th>
+                    <th>Tokens hoje</th>
+                    <th>Tokens 30d</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -295,6 +302,7 @@ export function UsagePane() {
                         <div className="usage-table-name">{m.month.requests} req</div>
                       </td>
                       <td>{money("USD", m.all.cost)}</td>
+                      <td>{compact(m.today.tokens.total)}</td>
                       <td>{compact(m.month.tokens.total)}</td>
                     </tr>
                   ))}
@@ -313,6 +321,8 @@ export function UsagePane() {
                   <th>Hoje</th>
                   <th>30 dias</th>
                   <th>Total</th>
+                  <th>Tokens hoje</th>
+                  <th>Tokens 30d</th>
                 </tr>
               </thead>
               <tbody>
@@ -340,6 +350,8 @@ export function UsagePane() {
                       <td>{money("USD", a.today.cost)}</td>
                       <td>{money("USD", a.month.cost)}</td>
                       <td>{money("USD", a.all.cost)}</td>
+                      <td>{compact(a.today.tokens.total)}</td>
+                      <td>{compact(a.month.tokens.total)}</td>
                     </tr>
                   )
                 })}
