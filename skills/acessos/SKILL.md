@@ -31,7 +31,7 @@ Usa o remote `gdrive:` já configurado no rclone; busca por nome usa a API do Dr
 |---|---|
 | `acessos_drive_listar` | Lista `caminho` (padrão raiz) com `profundidade` (1–3) |
 | `acessos_drive_buscar` | Busca por nome em todo o Drive (ou numa pasta em `caminho`) |
-| `acessos_drive_ler` | Lê arquivo de texto do Drive |
+| `acessos_drive_ler` | Lê texto do Drive por `caminho` ou `id`; Google Docs/Sheets/Slides são exportados como texto/CSV. Se o nome tiver `/`, use o `id` mostrado por `drive_buscar` |
 | `acessos_drive_gravar` | Cria/sobrescreve arquivo de texto no Drive |
 | `acessos_drive_baixar` | Baixa para caminho local liberado |
 | `acessos_drive_enviar` | Envia arquivo local para o Drive |

@@ -473,33 +473,66 @@ async function gdriveFolderId(path: string, token: string): Promise<string> {
 }
 
 async function gdrivePaths(ids: string[], token: string): Promise<Map<string, string>> {
-  const cache = new Map<string, string>()
+  const metaCache = new Map<string, { name: string; parent?: string }>()
   const out = new Map<string, string>()
+  const metaOf = async (id: string): Promise<{ name: string; parent?: string }> => {
+    const cached = metaCache.get(id)
+    if (cached) return cached
+    const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}?fields=id,name,parents&supportsAllDrives=true`
+    const data = (await gdriveGet(url, token)) as GFile
+    const m = {
+      name: data.name || "",
+      parent: data.parents && data.parents.length > 0 ? data.parents[0] : undefined,
+    }
+    metaCache.set(id, m)
+    return m
+  }
   for (const id of ids) {
     const parts: string[] = []
     let cur: string | undefined = id
-    for (let depth = 0; depth < 12 && cur && cur !== "root"; depth++) {
-      let meta = cache.get(cur)
-      if (meta === undefined) {
-        const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cur)}?fields=id,name,parents&supportsAllDrives=true`
-        const data = (await gdriveGet(url, token)) as GFile
-        meta = data.name || ""
-        if (data.parents && data.parents.length > 0) {
-          cache.set(cur, meta)
-          parts.unshift(meta)
-          cur = data.parents[0]
-          continue
-        }
-        cache.set(cur, meta)
-        parts.unshift(meta)
-        break
-      }
-      parts.unshift(meta)
-      break
+    for (let depth = 0; depth < 12 && cur; depth++) {
+      const m = await metaOf(cur)
+      if (!m.parent) break
+      parts.unshift(m.name)
+      cur = m.parent
     }
-    out.set(id, parts.filter(Boolean).join("/"))
+    out.set(id, parts.join("/"))
   }
   return out
+}
+
+async function gdriveFindFile(path: string, token: string): Promise<GFile | null> {
+  const segments = path.replace(/^\/+|\/+$/g, "").split("/").filter(Boolean)
+  if (segments.length === 0) return null
+  let parent = "root"
+  for (let i = 0; i < segments.length; i++) {
+    const last = i === segments.length - 1
+    const q = `name = '${gq(segments[i])}' and trashed = false and '${parent}' in parents` + (last ? "" : " and mimeType = 'application/vnd.google-apps.folder'")
+    const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name,mimeType,size,parents)&pageSize=5&supportsAllDrives=true&includeItemsFromAllDrives=true`
+    const data = (await gdriveGet(url, token)) as { files?: GFile[] }
+    if (!data.files || data.files.length === 0) return null
+    const f = last ? data.files.find((x) => x.mimeType !== "application/vnd.google-apps.folder") || data.files[0] : data.files.find((x) => x.mimeType === "application/vnd.google-apps.folder")
+    if (!f) return null
+    if (last) return f
+    parent = f.id
+  }
+  return null
+}
+
+async function gdriveExportText(id: string, mimeType: string, token: string): Promise<string> {
+  const targets: Record<string, string> = {
+    "application/vnd.google-apps.document": "text/plain",
+    "application/vnd.google-apps.spreadsheet": "text/csv",
+    "application/vnd.google-apps.presentation": "text/plain",
+  }
+  const target = targets[mimeType]
+  if (!target) throw new Error(`tipo de arquivo do Google não suportado para leitura direta (${mimeType}); baixe com acessos_drive_baixar`)
+  const res = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}/export?mimeType=${encodeURIComponent(target)}`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(25_000),
+  })
+  if (!res.ok) throw new Error(`exportação do Google Drive falhou (${res.status})`)
+  return await res.text()
 }
 
 async function gdriveSearchApi(query: string, folderPath: string, limit: number): Promise<string> {
@@ -545,7 +578,7 @@ async function gdriveSearchApi(query: string, folderPath: string, limit: number)
     .map((f) => {
       const kind = f.mimeType === "application/vnd.google-apps.folder" ? "dir " : "file"
       const size = f.mimeType === "application/vnd.google-apps.folder" ? 0 : Number(f.size || 0)
-      return `${kind} ${String(size).padStart(10)} ${paths.get(f.id) || f.name}`
+      return `${kind} ${String(size).padStart(10)} ${paths.get(f.id) || f.name}  (id: ${f.id})`
     })
     .join("\n")
 }
@@ -757,14 +790,15 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "drive_ler",
-    description: "Lê um arquivo de texto do Google Drive (conteúdo UTF-8).",
+    description:
+      "Lê um arquivo do Google Drive: texto UTF-8, ou Google Docs/Sheets/Slides (exportados como texto/CSV). Use o caminho ou o id retornado por drive_buscar (o id funciona mesmo quando o nome tem '/' ou ':' ).",
     inputSchema: {
       type: "object",
       properties: {
         caminho: { type: "string", description: "Caminho do arquivo no Drive." },
+        id: { type: "string", description: "ID do arquivo no Drive (opcional; alternativa ao caminho)." },
         limite: { type: "number", description: "Máximo de bytes (padrão 100000, máx. 500000)." },
       },
-      required: ["caminho"],
     },
   },
   {
@@ -1110,8 +1144,43 @@ async function runTool(name: string, args: Record<string, unknown>): Promise<str
   }
 
   if (name === "drive_ler") {
-    const ref = driveRef(String(args.caminho ?? ""))
+    const path = String(args.caminho ?? "")
+    const id = String(args.id ?? "").trim()
     const limit = Math.min(MAX_READ, Math.max(1, Number(args.limite) || DEFAULT_READ))
+    try {
+      const auth = await driveAccessToken()
+      if (auth) {
+        const file = id
+          ? ((await gdriveGet(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}?fields=id,name,mimeType,size,parents&supportsAllDrives=true`, auth.token)) as GFile)
+          : await gdriveFindFile(path, auth.token)
+        if (file && file.mimeType && file.mimeType.startsWith("application/vnd.google-apps.")) {
+          const text = await gdriveExportText(file.id, file.mimeType, auth.token)
+          return text.length > limit ? text.slice(0, limit) + "\n[truncado]" : text
+        }
+        if (file) {
+          // arquivo binário/texto comum: baixa pela API e devolve texto se for UTF-8
+          if (Number(file.size || 0) > MAX_READ && limit <= MAX_READ) {
+            // segue para rclone por caminho quando possível
+          } else {
+            const resApi = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}?alt=media&supportsAllDrives=true`, {
+              headers: { Authorization: `Bearer ${auth.token}` },
+              signal: AbortSignal.timeout(25_000),
+            })
+            if (resApi.ok) {
+              const buf = Buffer.from(await resApi.arrayBuffer())
+              if (buf.includes(0)) throw new Error("arquivo binário; baixe com acessos_drive_baixar")
+              const text = buf.subarray(0, limit).toString("utf8")
+              return text + (buf.length > limit ? "\n[truncado]" : "")
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (id) throw err instanceof Error ? err : new Error(String(err))
+      // cai para o rclone por caminho
+    }
+    if (!path.trim()) throw new Error("informe 'caminho' ou 'id'")
+    const ref = driveRef(path)
     const res = await drive(["cat", ref, "--count", String(limit)], 40_000)
     if (res.timedOut) throw new Error("rclone demorou demais para ler o arquivo do Drive")
     if (res.code !== 0) throw new Error(`rclone falhou (${res.code}): ${res.stderr.slice(-300)}`)
