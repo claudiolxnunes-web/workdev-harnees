@@ -3774,6 +3774,7 @@ export default function App() {
     <div className={`app ${maxRight ? "right-max" : ""}`}>
       <aside className="sidebar">
         <div className="brand">
+          <img className="brand-logo" src="/logo.svg" alt="" />
           WorkDev <span>Harness</span>
         </div>
         <button className="btn primary new-session" onClick={newSession}>
